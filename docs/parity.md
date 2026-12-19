@@ -212,7 +212,7 @@ This file defines what "works like Notion" means for OOorganize. Each row is one
 
 | Feature | Status | Phase | Notes |
 |---|---|---|---|
-| Docker Compose server | planned | 0 | |
+| Docker Compose server | done | 0 | |
 | Desktop app for Windows | planned | 8 | |
 | Desktop app for macOS | planned | 8 | |
 | Desktop app for Linux | planned | 8 | |

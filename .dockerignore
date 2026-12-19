@@ -1,0 +1,12 @@
+.git
+.aaagent
+**/node_modules
+**/dist
+data
+**/.env
+**/.env.*
+test-results
+playwright-report
+plan
+docs
+*.md

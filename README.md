@@ -31,6 +31,33 @@ pnpm dev:web
 
 The server listens on `127.0.0.1:7788` by default, and the web dev server proxies `/api`, `/v1`, `/mcp` and `/collab` to it.
 
+## Run with Docker
+
+Requires Docker with the Compose plugin. No local Node or pnpm is needed.
+
+```sh
+docker compose up --build
+```
+
+Then open [http://localhost:7788](http://localhost:7788). The `app` service waits for the `db` service (Postgres 17) to become healthy and runs database migrations on start. The database is stored in the `db-data` volume and the server's data directory (`/data`) in the `app-data` volume.
+
+To reach it from other devices on the network, bind to all interfaces with `OO_BIND=0.0.0.0`. `docker compose` reads `.env` in the repository root by itself; the server run without Docker does not.
+
+```sh
+OO_BIND=0.0.0.0 docker compose up --build
+```
+
+**Warning:** there are no accounts yet, so anyone on the network can open OOorganize. Only bind to other interfaces on a network you trust.
+
+Stop it with Ctrl+C. If it runs in the background:
+
+```sh
+docker compose up -d --build
+docker compose down
+```
+
+Data survives `docker compose down`. `docker compose down -v` deletes the volumes, including all data.
+
 ## Development
 
 Requires Node 24 and pnpm 12.
