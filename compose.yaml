@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ooorganize
+      POSTGRES_USER: ooorganize
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ooorganize}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ooorganize -d ooorganize"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  app:
+    build: .
+    image: ooorganize
+    environment:
+      DATABASE_URL: postgres://ooorganize@db:5432/ooorganize
+      PGPASSWORD: ${POSTGRES_PASSWORD:-ooorganize}
+    volumes:
+      - app-data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+    init: true
+    stop_grace_period: 15s
+    ports:
+      - "${OO_BIND:-127.0.0.1}:${OO_PORT:-7788}:7788"
+    restart: unless-stopped
+
+volumes:
+  db-data:
+  app-data:

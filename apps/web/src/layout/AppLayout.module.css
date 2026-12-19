@@ -1,0 +1,25 @@
+.shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.content {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: var(--space-5);
+}
+
+.backdrop {
+  position: fixed;
+  inset: var(--topbar-height) 0 0 0;
+  z-index: 10;
+  background-color: var(--color-overlay-backdrop);
+}

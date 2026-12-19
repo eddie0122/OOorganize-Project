@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@ooorganize/core": ["../core/src/index.ts"]
+    }
+  }
+}

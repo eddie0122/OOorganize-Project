@@ -1,0 +1,31 @@
+{
+  "name": "@ooorganize/db",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "files": [
+    "dist",
+    "migrations"
+  ],
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "generate": "TSX_TSCONFIG_PATH=tsconfig.drizzle.json drizzle-kit generate"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.6.3",
+    "@ooorganize/core": "workspace:*",
+    "drizzle-orm": "0.45.4",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1",
+    "drizzle-kit": "0.31.11"
+  }
+}

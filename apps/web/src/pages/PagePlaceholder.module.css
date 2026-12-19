@@ -1,0 +1,14 @@
+.page {
+  max-width: 640px;
+}
+
+.heading {
+  margin: 0 0 var(--space-4);
+  font-size: var(--text-xl);
+  font-weight: 600;
+}
+
+.note {
+  margin: 0;
+  color: var(--color-text-muted);
+}

@@ -1,0 +1,64 @@
+/*
+ * Design tokens for the whole app. Components use CSS Modules and only
+ * reference these variables; raw color values live here and nowhere else.
+ */
+
+:root {
+  color-scheme: light;
+
+  /* Colors */
+  --color-bg: #fbfbfa;
+  --color-surface: #f4f4f1;
+  --color-hover: #e9e9e5;
+  --color-text: #1c1e21;
+  --color-text-muted: #64696f;
+  --color-border: #e2e2de;
+  --color-accent: #3e6b8c;
+  --color-danger: #b42318;
+  --color-on-accent: #ffffff;
+  --color-overlay-backdrop: rgba(24, 26, 29, 0.4);
+  --shadow-overlay: 0 2px 12px rgba(24, 26, 29, 0.18);
+
+  /* Spacing */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  /* Radius */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+
+  /* Typography */
+  --font-ui:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+    "Noto Sans", "Apple SD Gothic Neo", "Malgun Gothic", "Yu Gothic", "Meiryo",
+    "Microsoft YaHei", "PingFang SC", "Hiragino Sans", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --text-sm: 12px;
+  --text-ui: 14px;
+  --text-lg: 18px;
+  --text-xl: 24px;
+
+  /* Layout */
+  --sidebar-width: 240px;
+  --topbar-height: 44px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-bg: #17181b;
+  --color-surface: #1d1f23;
+  --color-hover: #26292e;
+  --color-text: #e7e9ec;
+  --color-text-muted: #969ca4;
+  --color-border: #2c2f34;
+  --color-accent: #85b0cd;
+  --color-danger: #f28b82;
+  --color-on-accent: #14161a;
+  --color-overlay-backdrop: rgba(0, 0, 0, 0.55);
+  --shadow-overlay: 0 2px 12px rgba(0, 0, 0, 0.5);
+}
