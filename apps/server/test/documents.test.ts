@@ -807,27 +807,27 @@ describe("prototype documents and HTTP writes", () => {
     expect(rowsB[0]?.id).toMatch(UUID_PATTERN);
   }, 20_000);
 
-  it("8. duplicate ids from concurrent moves are repaired and reach both clients", async () => {
+  it("8. duplicate ids from concurrent moves merge into one and reach both clients", async () => {
     const server = await makeServer();
     const pageId = await createPage(server);
     const a = await makeClient(server.port, pageId);
     const b = await makeClient(server.port, pageId);
     const firstId = projectBlocks(a.doc)[0]?.id ?? "";
-    updateBlock(a.doc, firstId, { content: "one" }, "client-a");
-    insertBlocks(a.doc, [{ type: "paragraph", content: "two" }], {}, "client-a");
-    insertBlocks(a.doc, [{ type: "paragraph", content: "three" }], {}, "client-a");
+    updateBlock(a.doc, firstId, { content: "a" }, "client-a");
+    insertBlocks(a.doc, [{ type: "paragraph", content: "b" }], {}, "client-a");
+    insertBlocks(a.doc, [{ type: "paragraph", content: "c" }], {}, "client-a");
     await waitFor(
       () => {
         const rows = projectBlocks(b.doc);
-        return rows.some((row) => row.plainText === "three") ? true : undefined;
+        return rows.some((row) => row.plainText === "c") ? true : undefined;
       },
       5000,
       "second client to receive blocks",
     );
     const rowsA = projectBlocks(a.doc);
-    const target = rowsA.find((row) => row.plainText === "two");
-    const one = rowsA.find((row) => row.plainText === "one");
-    const three = rowsA.find((row) => row.plainText === "three");
+    const target = rowsA.find((row) => row.plainText === "b");
+    const one = rowsA.find((row) => row.plainText === "a");
+    const three = rowsA.find((row) => row.plainText === "c");
     if (!target || !one || !three) throw new Error("expected blocks");
 
     // Both clients concurrently "move" another block onto the same id.
@@ -856,7 +856,7 @@ describe("prototype documents and HTTP writes", () => {
           .from(blocks)
           .where(eq(blocks.pageId, pageId));
         const ids = rows.map((row) => row.id);
-        if (ids.length !== 3 || new Set(ids).size !== 3) return undefined;
+        if (ids.length !== 1 || ids[0] !== target.id) return undefined;
         const pa = projectBlocks(a.doc)
           .map((row) => row.id)
           .sort();
@@ -869,9 +869,13 @@ describe("prototype documents and HTTP writes", () => {
         return true;
       },
       15_000,
-      "duplicate ids to be repaired and synced",
+      "duplicate ids to be merged and synced",
     );
     await waitForTableMatch(server, pageId, [a.doc, b.doc], 5000);
+    const finalRows = await tableProjection(server, pageId);
+    expect(finalRows).toHaveLength(1);
+    expect(finalRows[0]?.id).toBe(target.id);
+    expect([...(finalRows[0]?.plainText ?? "")].sort().join("")).toBe("abc");
   }, 30_000);
 
   it("9. created_at never changes and last_edited_at changes only on edited blocks", async () => {
@@ -1887,4 +1891,57 @@ describe("prototype documents and HTTP writes", () => {
     expect(httpNodes.some((node) => node.id === movedId)).toBe(false);
     expect(httpNodes.some((node) => node.plainText.includes("cat cat"))).toBe(false);
   }, 40_000);
+
+  it("25. two providers moving the same block at once leave one copy with both texts", async () => {
+    const server = await makeServer();
+    const { pageId, ids } = await setupRecoveryPage(server, ["Parent", "Moved", "Other", "Tail"]);
+    const parentId = ids.get("Parent") ?? "";
+    const movedId = ids.get("Moved") ?? "";
+    const otherId = ids.get("Other") ?? "";
+    const a = await makeClient(server.port, pageId);
+    const b = await makeClient(server.port, pageId);
+    await waitFor(
+      () => (projectBlocks(b.doc).some((row) => row.id === movedId) ? true : undefined),
+      5000,
+      "setup to reach client B",
+    );
+
+    await goOffline(b);
+    const captured = captureUpdates(b.doc, b.provider);
+    moveIntoParent(b.doc, movedId, otherId, "client-b");
+    typeInto(b.doc, movedId, " cat cat", "client-b");
+    captured.stop();
+    expect(captured.updates.length).toBeGreaterThan(0);
+
+    moveIntoParent(a.doc, movedId, parentId, "client-a");
+    typeInto(a.doc, movedId, "aa", "client-a");
+    await waitFor(
+      () => (a.provider.unsyncedChanges === 0 ? true : undefined),
+      5000,
+      "move and typing to reach the server",
+    );
+    const b2 = await reconnectWithUpdates(server.port, pageId, b, captured.updates);
+
+    const sorted = (value: string): string => [...value].sort().join("");
+    const expected = sorted("Moved cat cataa");
+    const movedBlockIsMerged = (doc: Y.Doc): boolean => {
+      const rows = projectBlocks(doc);
+      const matches = rows.filter((row) => row.id === movedId);
+      const row = matches[0];
+      return (
+        matches.length === 1 && row?.parentBlockId === otherId && sorted(row.plainText) === expected
+      );
+    };
+    await waitFor(
+      () => (movedBlockIsMerged(a.doc) && movedBlockIsMerged(b2.doc) ? true : undefined),
+      15_000,
+      "both clients to show one moved block at the later place with both texts",
+    );
+    const http = await api(server, "GET", `/api/prototype/pages/${pageId}/blocks`);
+    expect(http.status).toBe(200);
+    const movedNodes = flattenHttpBlocks(http.json?.blocks).filter((node) => node.id === movedId);
+    expect(movedNodes).toHaveLength(1);
+    expect(movedNodes[0]?.parentBlockId).toBe(otherId);
+    expect(sorted(movedNodes[0]?.plainText ?? "")).toBe(expected);
+  }, 60_000);
 });

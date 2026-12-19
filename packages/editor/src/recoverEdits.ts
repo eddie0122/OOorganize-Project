@@ -55,6 +55,8 @@ interface Recovery {
   /** Lost blocks without a living copy, by id. */
   pending: Map<string, Y.Item>;
   circle: Set<string>;
+  /** Two living copies of one block are merged, instead of edits that were lost. */
+  copies: boolean;
   result: RecoveryResult;
 }
 
@@ -318,8 +320,7 @@ function insertText(text: Y.XmlText, offset: number, units: Unit[]): number {
 
 /**
  * Inserts units into living content. `position` is an index into `living`.
- * Never leaves two text nodes side by side: every open editor would join them
- * at the same time, and the text would appear twice.
+ * Never leaves two text nodes side by side, so that the stored text stays simple.
  */
 function insertUnits(content: Y.XmlElement, living: Unit[], position: number, units: Unit[]): void {
   const left = living[position - 1];
@@ -461,9 +462,15 @@ function findBase(
   if (!item) return null;
   // Text that only one side ever saw must not count as common.
   const isNew = item.id.clock >= (recovery.before.get(item.id.client) ?? 0);
-  const common = isNew
-    ? (i: Y.Item, clock: number) => clock < (recovery.before.get(i.id.client) ?? 0)
-    : (i: Y.Item, clock: number) => inRanges(recovery.knownDeleted, i.id.client, clock);
+  const onServer = (i: Y.Item, clock: number): boolean =>
+    clock < (recovery.before.get(i.id.client) ?? 0);
+  const byAuthor = (i: Y.Item, clock: number): boolean =>
+    inRanges(recovery.knownDeleted, i.id.client, clock);
+  const common = recovery.copies
+    ? (i: Y.Item, clock: number) => onServer(i, clock) && byAuthor(i, clock)
+    : isNew
+      ? onServer
+      : byAuthor;
   let best: { units: Unit[]; element: Y.XmlElement; match: Int32Array } | null = null;
   let bestDistance = Number.POSITIVE_INFINITY;
   for (const element of olderVersions(source, id, recovery.doc)) {
@@ -488,18 +495,18 @@ function findBase(
   return best;
 }
 
-const existed = (item: Y.Item | null, recovery: Recovery): boolean =>
-  item !== null && item.id.clock < (recovery.before.get(item.id.client) ?? 0);
-
 /** True if the block stood somewhere else before it was put into `owner`. */
-function movedInto(owner: Y.XmlElement, id: string, doc: Y.Doc): boolean {
+const movedInto = (owner: Y.XmlElement, id: string, doc: Y.Doc): boolean =>
+  stoodElsewhere(idOf(owner), id, doc);
+
+function stoodElsewhere(ownerId: string | null, id: string, doc: Y.Doc): boolean {
   for (const structs of doc.store.clients.values()) {
     for (const struct of structs) {
       if (!(struct instanceof Y.Item) || !struct.deleted) continue;
       const element = elementOf(struct);
       if (element?.nodeName !== "blockContainer" || idOf(element) !== id) continue;
       const other = ownerOf(element);
-      if ((other ? idOf(other) : null) !== idOf(owner)) return true;
+      if ((other ? idOf(other) : null) !== ownerId) return true;
     }
   }
   return false;
@@ -581,15 +588,7 @@ function recoverContent(content: Y.XmlElement, block: Y.XmlElement, recovery: Re
     return;
   }
   const source = readUnits(content, isLost(recovery));
-  // Two living copies of one block: neither contains the other's later edits,
-  // so the lost one is compared with the copy that stays.
-  const container = raw(block)._item;
-  const copies =
-    container &&
-    existed(container, recovery) &&
-    lost(container, container.id.clock) &&
-    existed(raw(livingBlock)._item, recovery);
-  const base = copies ? null : findBase(content, source, id, recovery);
+  const base = findBase(content, source, id, recovery);
   const baseUnits = base?.units ?? readUnits(livingContent, (i) => !i.deleted);
   const match = base?.match ?? matchUnits(source, baseUnits);
   if (!text.has(livingContent.nodeName)) {
@@ -770,6 +769,89 @@ function recover(recovery: Recovery): void {
   }
 }
 
+const blocksById = (doc: Y.Doc): Map<string, Y.XmlElement[]> => {
+  const found = new Map<string, Y.XmlElement[]>();
+  const visit = (parent: Parent): void => {
+    for (const child of parent.toArray()) {
+      if (!(child instanceof Y.XmlElement) || loadNames().content.has(child.nodeName)) continue;
+      const id = ID_NODES.has(child.nodeName) ? idOf(child) : null;
+      if (id) found.set(id, [...(found.get(id) ?? []), child]);
+      visit(child);
+    }
+  };
+  visit(doc.getXmlFragment(DOCUMENT_FRAGMENT));
+  return found;
+};
+
+const isInside = (inner: Y.XmlElement, outer: Y.XmlElement): boolean => {
+  for (let at = parentElement(inner); at; at = parentElement(at)) if (at === outer) return true;
+  return false;
+};
+
+/**
+ * Two people who move the same block at the same time leave two copies with one
+ * id. The copy from the latest update stays. The others are deleted and then
+ * merged into it like any other lost edit.
+ */
+function mergeCopies(
+  doc: Y.Doc,
+  knownDeleted: Ranges,
+  before: Map<number, number>,
+  result: RecoveryResult,
+): void {
+  const merged = new Set<string>();
+  for (;;) {
+    const copies = [...blocksById(doc).values()].find((list) => list.length > 1);
+    if (!copies) return;
+    const id = idOf(copies[0] as Y.XmlElement) ?? "";
+    const score = (copy: Y.XmlElement): number => {
+      const owner = ownerOf(copy);
+      const item = raw(copy)._item;
+      const isNew = item !== null && item.id.clock >= (before.get(item.id.client) ?? 0);
+      // A copy that only came along inside its moved parent gives way to one that was moved itself.
+      return (stoodElsewhere(owner ? idOf(owner) : null, id, doc) ? 2 : 0) + (isNew ? 1 : 0);
+    };
+    const [keep] = copies
+      .filter((copy) => !copies.some((other) => isInside(copy, other)))
+      .sort((a, b) => score(b) - score(a));
+    if (merged.has(id)) {
+      // Merge repair filled an emptied column again, always with the same id.
+      doc.transact(() => {
+        for (const copy of copies) if (copy !== keep) setAttribute(copy, "id", newUuid());
+      }, RECOVERY_ORIGIN);
+      continue;
+    }
+    merged.add(id);
+    const lost: Ranges = { clients: new Map() };
+    doc.transact((transaction) => {
+      for (const copy of copies) {
+        const parent = copy.parent;
+        if (copy === keep || raw(copy)._item?.deleted || !(parent instanceof Y.XmlFragment))
+          continue;
+        parent.delete(parent.toArray().indexOf(copy), 1);
+      }
+      for (const [client, ranges] of transaction.deleteSet.clients) {
+        for (const { clock, len } of ranges) addRange(lost, client, clock, len);
+      }
+      for (const ranges of lost.clients.values()) ranges.sort((a, b) => a.clock - b.clock);
+      const living = new Map<string, Y.XmlElement>();
+      register(doc.getXmlFragment(DOCUMENT_FRAGMENT), living);
+      recover({
+        doc,
+        lost,
+        knownDeleted,
+        before,
+        living,
+        restored: new Set(),
+        pending: new Map(),
+        circle: new Set(),
+        copies: true,
+        result,
+      });
+    }, RECOVERY_ORIGIN);
+  }
+}
+
 /**
  * Applies a client update to a server document and puts back edits that Yjs
  * would drop, because they were made inside content that somebody else moved,
@@ -830,7 +912,33 @@ export function applyUpdateWithRecovery(
   } finally {
     doc.off("beforeObserverCalls", listener);
   }
-  if (lost.clients.size === 0 || !before) return result;
+  if (!before) return result;
+  if (lost.clients.size > 0) recoverLost(doc, lost, knownDeleted, before, result);
+  if (placesBlocks(doc, before)) mergeCopies(doc, knownDeleted, before, result);
+  return result;
+}
+
+/** True if a block was inserted, or given an id, since `before`. */
+function placesBlocks(doc: Y.Doc, before: Map<number, number>): boolean {
+  for (const [client, structs] of doc.store.clients) {
+    const from = before.get(client) ?? 0;
+    if (Y.getState(doc.store, client) <= from) continue;
+    for (let at = Y.findIndexSS(structs, from); at < structs.length; at += 1) {
+      const item = structs[at];
+      if (!(item instanceof Y.Item) || item.deleted) continue;
+      if (item.parentSub === "id" || ID_NODES.has(elementOf(item)?.nodeName ?? "")) return true;
+    }
+  }
+  return false;
+}
+
+function recoverLost(
+  doc: Y.Doc,
+  lost: Ranges,
+  knownDeleted: Ranges,
+  before: Map<number, number>,
+  result: RecoveryResult,
+): void {
   const living = new Map<string, Y.XmlElement>();
   register(doc.getXmlFragment(DOCUMENT_FRAGMENT), living);
   doc.transact(
@@ -839,14 +947,14 @@ export function applyUpdateWithRecovery(
         doc,
         lost,
         knownDeleted,
-        before: before ?? new Map(),
+        before,
         living,
         restored: new Set(),
         pending: new Map(),
         circle: new Set(),
+        copies: false,
         result,
       }),
     RECOVERY_ORIGIN,
   );
-  return result;
 }
