@@ -10,6 +10,27 @@ OOorganize is a self-hosted workspace that is planned to work like Notion: neste
 - [Architecture](docs/architecture.md)
 - [Notion parity](docs/parity.md)
 
+## Running
+
+Requires Node 24 and pnpm 12.
+
+```sh
+pnpm install
+pnpm build
+pnpm start
+```
+
+Then open [http://localhost:7788](http://localhost:7788). The server reads `OO_HOST`, `OO_PORT`, `OO_DATA_DIR`, `DATABASE_URL`, `OO_WEB_DIR` and `OO_LOG_LEVEL` from the environment; [`.env.example`](.env.example) lists them with their defaults. It does not load `.env` by itself.
+
+For development, run the server and the web dev server in two terminals:
+
+```sh
+pnpm dev:server
+pnpm dev:web
+```
+
+The server listens on `127.0.0.1:7788` by default, and the web dev server proxies `/api`, `/v1`, `/mcp` and `/collab` to it.
+
 ## Development
 
 Requires Node 24 and pnpm 12.

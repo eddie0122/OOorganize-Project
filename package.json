@@ -12,7 +12,10 @@
     "format": "biome check --write .",
     "typecheck": "tsc -b && tsc -p tsconfig.tests.json && tsc -p apps/web",
     "test": "vitest run",
-    "build": "pnpm -r --if-present run build"
+    "build": "pnpm -r --if-present run build",
+    "dev:server": "apps/server/node_modules/.bin/tsx watch --conditions=source apps/server/src/main.ts",
+    "dev:web": "pnpm --filter @ooorganize/web dev",
+    "start": "node apps/server/dist/main.js"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",

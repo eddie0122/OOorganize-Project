@@ -17,10 +17,10 @@ OOorganize is a planned self-hosted workspace that will work like Notion: nested
 
 ## Folder layout
 
-The workspace scaffold, `apps/web`, `packages/core` and `packages/db` exist today. Every other folder is planned.
+The workspace scaffold, `apps/web`, `apps/server`, `packages/core` and `packages/db` exist today. Every other folder is planned.
 
 ```
-apps/server          planned   REST, realtime, jobs, serves the web app
+apps/server          exists    today: config, health check, error format, serves the web app; planned: REST, realtime, jobs
 apps/web             exists    React app shell: routing, layout, theme, server status
 apps/runner          planned   runs plugin Workers, isolated from the server
 apps/desktop         planned   Electron shell
@@ -35,7 +35,7 @@ packages/cli         planned   `oo` command
 
 ## Rules that are expensive to change later
 
-These rules describe the planned system. Beyond the workspace scaffold, `apps/web`, `packages/core` (`newId`, `parseId`) and `packages/db`, none of it is built yet.
+These rules describe the planned system. Beyond the workspace scaffold, `apps/web`, `apps/server`, `packages/core` (`newId`, `parseId`) and `packages/db`, none of it is built yet.
 
 ### 1. The data model follows Notion's API objects
 
