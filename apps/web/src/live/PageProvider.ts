@@ -1,4 +1,5 @@
 import { HocuspocusProvider } from "@hocuspocus/provider";
+import * as decoding from "lib0/decoding";
 import * as Y from "yjs";
 
 interface PageProviderState {
@@ -20,6 +21,20 @@ function stateOf(provider: PageProvider): PageProviderState {
 
 const REPLAY_ORIGIN = Symbol("oo-page-provider-replay");
 const MAX_UNACKNOWLEDGED = 200;
+
+const SYNC_MESSAGE = 0;
+const SYNC_UPDATE = 2;
+
+function isUpdateMessage(data: unknown): boolean {
+  if (!(data instanceof ArrayBuffer || data instanceof Uint8Array)) {
+    return false;
+  }
+  const decoder = decoding.createDecoder(new Uint8Array(data as ArrayBuffer));
+  decoding.readVarString(decoder); // document name
+  return (
+    decoding.readVarUint(decoder) === SYNC_MESSAGE && decoding.readVarUint(decoder) === SYNC_UPDATE
+  );
+}
 
 /**
  * Keeps local edits that have not been acknowledged yet and sends them before
@@ -73,6 +88,18 @@ export class PageProvider extends HocuspocusProvider {
       this.incrementUnsyncedChanges();
     }
     state.streaming = true;
+  }
+
+  /**
+   * Updates that arrive before the server's full state are parts of changes whose other parts are
+   * still missing here. Applying them could show a block without content, which merge repair would
+   * fill with an empty paragraph. The full state that follows contains them.
+   */
+  override onMessage(event: MessageEvent): void {
+    if (!this.isSynced && isUpdateMessage(event.data)) {
+      return;
+    }
+    super.onMessage(event);
   }
 
   override onClose(): void {

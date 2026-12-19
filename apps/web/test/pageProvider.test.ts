@@ -4,9 +4,22 @@ import type {
   HocuspocusProviderConfiguration,
   HocuspocusProviderWebsocket,
 } from "@hocuspocus/provider";
+import {
+  blocksToYDoc,
+  DOCUMENT_FRAGMENT,
+  installMergeRepair,
+  projectBlocks,
+  updateBlock,
+} from "@ooorganize/editor";
+import * as encoding from "lib0/encoding";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Awareness, encodeAwarenessUpdate } from "y-protocols/awareness";
+import * as syncProtocol from "y-protocols/sync";
 import * as Y from "yjs";
 import { PageProvider } from "../src/live/PageProvider.js";
+
+const DOCUMENT_NAME = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const PAGE_BLOCK_ID = "11111111-1111-4111-8111-111111111111";
 
 class FakeWebsocketProvider {
   readonly sent: Uint8Array[] = [];
@@ -38,18 +51,86 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function createProvider(doc: Y.Doc) {
+function createProvider(doc: Y.Doc, awareness: Awareness | null = null) {
   const socket = new FakeWebsocketProvider();
   const provider = new PageProvider({
-    name: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    name: DOCUMENT_NAME,
     document: doc,
     websocketProvider: socket as unknown as HocuspocusProviderWebsocket,
-    awareness: null,
+    awareness,
     token: null,
   } as HocuspocusProviderConfiguration);
   providers.push(provider);
   provider.attach();
   return { provider, socket };
+}
+
+function encodeMessage(write: (encoder: encoding.Encoder) => void): Uint8Array {
+  return encoding.encode((encoder) => {
+    encoding.writeVarString(encoder, DOCUMENT_NAME);
+    write(encoder);
+  });
+}
+
+function updateMessage(update: Uint8Array): Uint8Array {
+  return encodeMessage((encoder) => {
+    encoding.writeVarUint(encoder, 0);
+    syncProtocol.writeUpdate(encoder, update);
+  });
+}
+
+function syncStep2Message(doc: Y.Doc): Uint8Array {
+  return encodeMessage((encoder) => {
+    encoding.writeVarUint(encoder, 0);
+    syncProtocol.writeSyncStep2(encoder, doc);
+  });
+}
+
+function receive(provider: PageProvider, message: Uint8Array): void {
+  provider.onMessage(new MessageEvent("message", { data: message }));
+}
+
+function updateFrom(base: Y.Doc, change: (doc: Y.Doc) => void): Uint8Array {
+  const copy = new Y.Doc();
+  Y.applyUpdate(copy, Y.encodeStateAsUpdate(base));
+  change(copy);
+  try {
+    return Y.encodeStateAsUpdate(copy, Y.encodeStateVector(base));
+  } finally {
+    copy.destroy();
+  }
+}
+
+function findBlockContainer(doc: Y.Doc, id: string): Y.XmlElement {
+  const visit = (element: Y.XmlElement): Y.XmlElement | null => {
+    if (element.nodeName === "blockContainer" && element.getAttribute("id") === id) {
+      return element;
+    }
+    for (const child of element.toArray()) {
+      if (child instanceof Y.XmlElement) {
+        const found = visit(child);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+  for (const child of doc.getXmlFragment(DOCUMENT_FRAGMENT).toArray()) {
+    if (child instanceof Y.XmlElement) {
+      const found = visit(child);
+      if (found) return found;
+    }
+  }
+  throw new Error(`No block container with id ${id}`);
+}
+
+function contentElements(container: Y.XmlElement): Y.XmlElement[] {
+  return container
+    .toArray()
+    .filter(
+      (child): child is Y.XmlElement =>
+        child instanceof Y.XmlElement &&
+        (child.nodeName === "paragraph" || child.nodeName === "heading"),
+    );
 }
 
 class Reader {
@@ -272,5 +353,197 @@ describe("PageProvider", () => {
     const second = parseMessage(socket.sent[1] ?? new Uint8Array());
     expect(second.syncType).toBe(0);
     expect(provider.unsyncedChanges).toBe(2);
+  });
+
+  it("7. ignores an update message before the first sync and applies SyncStep2 and later updates", () => {
+    const doc = new Y.Doc();
+    const { provider, socket } = createProvider(doc);
+
+    const early = updateFrom(new Y.Doc(), (copy) => {
+      edit(copy, "a");
+      edit(copy, " cat cat");
+    });
+    receive(provider, updateMessage(early));
+    expect(doc.getText("text").toString()).toBe("");
+    expect(socket.sent).toHaveLength(0);
+    expect(provider.isSynced).toBe(false);
+
+    const server = new Y.Doc();
+    edit(server, "a");
+    edit(server, " cat cat");
+    edit(server, "😀");
+    edit(server, "한글");
+    receive(provider, syncStep2Message(server));
+    expect(provider.isSynced).toBe(true);
+    expect(doc.getText("text").toString()).toBe("a cat cat😀한글");
+    expect(socket.sent).toHaveLength(0);
+
+    const later = new Y.Doc();
+    Y.applyUpdate(later, Y.encodeStateAsUpdate(server));
+    edit(later, "!");
+    const laterUpdate = Y.encodeStateAsUpdate(later, Y.encodeStateVector(doc));
+    receive(provider, updateMessage(laterUpdate));
+    expect(doc.getText("text").toString()).toBe("a cat cat😀한글!");
+    expect(socket.sent).toHaveLength(0);
+    later.destroy();
+    server.destroy();
+  });
+
+  it("8. ignores updates after onClose until the next SyncStep2", () => {
+    const doc = new Y.Doc();
+    const { provider, socket } = createProvider(doc);
+
+    const server = new Y.Doc();
+    edit(server, "a cat cat");
+    receive(provider, syncStep2Message(server));
+    expect(provider.isSynced).toBe(true);
+    expect(doc.getText("text").toString()).toBe("a cat cat");
+
+    const afterSync = new Y.Doc();
+    Y.applyUpdate(afterSync, Y.encodeStateAsUpdate(server));
+    edit(afterSync, "😀");
+    receive(provider, updateMessage(Y.encodeStateAsUpdate(afterSync, Y.encodeStateVector(doc))));
+    expect(doc.getText("text").toString()).toBe("a cat cat😀");
+    afterSync.destroy();
+
+    provider.onClose();
+    expect(provider.isSynced).toBe(false);
+    socket.sent.length = 0;
+
+    const afterClose = updateFrom(doc, (copy) => {
+      edit(copy, "한글");
+      edit(copy, "cat cat");
+    });
+    receive(provider, updateMessage(afterClose));
+    expect(doc.getText("text").toString()).toBe("a cat cat😀");
+    expect(socket.sent).toHaveLength(0);
+
+    const nextServer = new Y.Doc();
+    Y.applyUpdate(nextServer, Y.encodeStateAsUpdate(doc));
+    edit(nextServer, "한글");
+    edit(nextServer, "cat cat");
+    receive(provider, syncStep2Message(nextServer));
+    expect(provider.isSynced).toBe(true);
+    expect(doc.getText("text").toString()).toBe("a cat cat😀한글cat cat");
+    expect(socket.sent).toHaveLength(0);
+
+    const afterNextSync = new Y.Doc();
+    Y.applyUpdate(afterNextSync, Y.encodeStateAsUpdate(nextServer));
+    edit(afterNextSync, "!");
+    receive(
+      provider,
+      updateMessage(Y.encodeStateAsUpdate(afterNextSync, Y.encodeStateVector(doc))),
+    );
+    expect(doc.getText("text").toString()).toBe("a cat cat😀한글cat cat!");
+    nextServer.destroy();
+    afterNextSync.destroy();
+    server.destroy();
+  });
+
+  it("9. ignores a content deletion before SyncStep2 so merge repair queues nothing", () => {
+    const doc = blocksToYDoc([
+      { id: PAGE_BLOCK_ID, type: "paragraph", props: {}, content: "a cat cat", children: [] },
+    ]);
+    const stopMergeRepair = installMergeRepair(doc);
+    try {
+      const { provider, socket } = createProvider(doc);
+      expect(projectBlocks(doc).map((row) => [row.type, row.plainText])).toEqual([
+        ["paragraph", "a cat cat"],
+      ]);
+      const before = Y.encodeStateAsUpdate(doc);
+
+      const deleting = new Y.Doc();
+      Y.applyUpdate(deleting, before);
+      const deletingContainer = findBlockContainer(deleting, PAGE_BLOCK_ID);
+      const paragraphIndex = deletingContainer
+        .toArray()
+        .findIndex((child) => child instanceof Y.XmlElement && child.nodeName === "paragraph");
+      expect(paragraphIndex).toBeGreaterThanOrEqual(0);
+      deleting.transact(() => {
+        deletingContainer.delete(paragraphIndex, 1);
+      }, "remote");
+      const deletionUpdate = Y.encodeStateAsUpdate(deleting, Y.encodeStateVector(doc));
+      deleting.destroy();
+
+      receive(provider, updateMessage(deletionUpdate));
+      expect(Y.encodeStateAsUpdate(doc)).toEqual(before);
+      expect(projectBlocks(doc).map((row) => [row.type, row.plainText])).toEqual([
+        ["paragraph", "a cat cat"],
+      ]);
+      expect(socket.sent).toHaveLength(0);
+      expect(provider.unsyncedChanges).toBe(0);
+
+      const server = new Y.Doc();
+      Y.applyUpdate(server, Y.encodeStateAsUpdate(doc));
+      updateBlock(server, PAGE_BLOCK_ID, { type: "heading" }, "remote");
+      receive(provider, syncStep2Message(server));
+
+      expect(provider.isSynced).toBe(true);
+      expect(projectBlocks(doc).map((row) => [row.type, row.plainText])).toEqual([
+        ["heading", "a cat cat"],
+      ]);
+      const container = findBlockContainer(doc, PAGE_BLOCK_ID);
+      expect(contentElements(container)).toHaveLength(1);
+      expect(contentElements(container)[0]?.nodeName).toBe("heading");
+      expect(socket.sent).toHaveLength(0);
+      expect(provider.unsyncedChanges).toBe(0);
+      server.destroy();
+    } finally {
+      stopMergeRepair();
+    }
+  });
+
+  it("10. handles awareness, authentication and sync status messages while unsynced", () => {
+    const doc = new Y.Doc();
+    const awareness = new Awareness(doc);
+    const { provider, socket } = createProvider(doc, awareness);
+    expect(provider.isSynced).toBe(false);
+
+    const remoteDoc = new Y.Doc();
+    const remoteAwareness = new Awareness(remoteDoc);
+    remoteAwareness.setLocalStateField("user", { name: "a" });
+    receive(
+      provider,
+      encodeMessage((encoder) => {
+        encoding.writeVarUint(encoder, 1);
+        encoding.writeVarUint8Array(
+          encoder,
+          encodeAwarenessUpdate(remoteAwareness, [remoteDoc.clientID]),
+        );
+      }),
+    );
+    expect(provider.awareness?.getStates().has(remoteDoc.clientID)).toBe(true);
+    expect(provider.isSynced).toBe(false);
+    expect(socket.sent).toHaveLength(0);
+
+    receive(
+      provider,
+      encodeMessage((encoder) => {
+        encoding.writeVarUint(encoder, 2);
+        encoding.writeVarUint(encoder, 2);
+        encoding.writeVarString(encoder, "read-write");
+      }),
+    );
+    expect(provider.isAuthenticated).toBe(true);
+    expect(provider.authorizedScope).toBe("read-write");
+    expect(provider.isSynced).toBe(false);
+    expect(socket.sent).toHaveLength(0);
+
+    edit(doc, "a");
+    edit(doc, " cat cat");
+    expect(provider.unsyncedChanges).toBe(2);
+    receive(
+      provider,
+      encodeMessage((encoder) => {
+        encoding.writeVarUint(encoder, 8);
+        encoding.writeVarUint(encoder, 1);
+      }),
+    );
+    expect(provider.unsyncedChanges).toBe(1);
+    expect(provider.isSynced).toBe(false);
+    expect(socket.sent).toHaveLength(0);
+
+    remoteAwareness.destroy();
+    remoteDoc.destroy();
   });
 });

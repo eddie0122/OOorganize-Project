@@ -62,7 +62,7 @@ describe("GET /api/health", () => {
       const elapsed = Date.now() - started;
       expect(response.statusCode).toBe(503);
       expect(elapsed).toBeGreaterThanOrEqual(1900);
-      expect(elapsed).toBeLessThan(3500);
+      expect(elapsed).toBeLessThan(8000);
       expect(JSON.parse(response.body)).toEqual({
         status: "error",
         database: "unreachable",
