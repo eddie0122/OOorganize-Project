@@ -31,6 +31,8 @@ pnpm dev:web
 
 The server listens on `127.0.0.1:7788` by default, and the web dev server proxies `/api`, `/v1`, `/mcp` and `/collab` to it.
 
+To try the live editing prototype, build the app, then run `OO_PROTOTYPE=1 pnpm start` and open [http://localhost:7788/prototype/editor](http://localhost:7788/prototype/editor). Press "New prototype page" and open the same address in a second browser window to edit together. There are no accounts yet, so anyone who can reach the server can read and change the prototype pages; only run it on a network you trust.
+
 ## Run with Docker
 
 Requires Docker with the Compose plugin. No local Node or pnpm is needed.
