@@ -1,0 +1,32 @@
+.themeControl {
+  display: inline-flex;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.option:hover {
+  background-color: var(--color-hover);
+  color: var(--color-text);
+}
+
+.selected {
+  background-color: var(--color-hover);
+  color: var(--color-accent);
+}

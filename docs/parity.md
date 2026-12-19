@@ -22,7 +22,7 @@ This file defines what "works like Notion" means for OOorganize. Each row is one
 | Recent pages | planned | 1 | |
 | Breadcrumbs | planned | 1 | |
 | Keyboard shortcuts | planned | 1 | |
-| Light and dark theme | planned | 1 | |
+| Light and dark theme | partial | 1 | Theme control in the app shell |
 | Page lock | planned | 3 | |
 | Page history | planned | 3 | |
 | Templates | planned | 2 | |

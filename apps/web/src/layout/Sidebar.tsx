@@ -1,0 +1,39 @@
+import { NavLink } from "react-router";
+import { HomeIcon } from "../icons.js";
+import styles from "./Sidebar.module.css";
+
+interface SidebarProps {
+  /** True when the sidebar renders as an overlay above the content. */
+  mobile: boolean;
+}
+
+/** The navigation sidebar: app name, Home link and the pages section. */
+export function Sidebar({ mobile }: SidebarProps) {
+  return (
+    <aside
+      id="sidebar"
+      className={mobile ? `${styles.sidebar} ${styles.overlay}` : styles.sidebar}
+      aria-label="Sidebar"
+    >
+      <div className={styles.brand}>
+        <span className={styles.appName}>OOorganize</span>
+      </div>
+      <nav className={styles.nav} aria-label="Main">
+        <NavLink
+          to="/"
+          end
+          className={({ isActive }) =>
+            isActive ? `${styles.link} ${styles.activeLink}` : styles.link
+          }
+        >
+          <HomeIcon />
+          <span>Home</span>
+        </NavLink>
+      </nav>
+      <section className={styles.section} aria-label="Pages">
+        <h2 className={styles.sectionTitle}>Pages</h2>
+        <p className={styles.empty}>No pages yet</p>
+      </section>
+    </aside>
+  );
+}

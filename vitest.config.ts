@@ -14,7 +14,7 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    include: ["{apps,packages}/*/test/**/*.test.ts"],
+    include: ["{apps,packages}/*/test/**/*.test.ts", "{apps,packages}/*/test/**/*.test.tsx"],
     exclude: [".aaagent/**", "**/node_modules/**", "**/dist/**"],
   },
 });

@@ -10,7 +10,7 @@
   "scripts": {
     "lint": "biome check .",
     "format": "biome check --write .",
-    "typecheck": "tsc -b && tsc -p tsconfig.tests.json",
+    "typecheck": "tsc -b && tsc -p tsconfig.tests.json && tsc -p apps/web",
     "test": "vitest run",
     "build": "pnpm -r --if-present run build"
   },
@@ -18,7 +18,7 @@
     "@biomejs/biome": "2.6.11",
     "@types/node": "^24.0.0",
     "typescript": "7.1.2",
-    "vite": "7.3.8",
+    "vite": "8.4.4",
     "vitest": "5.1.2"
   }
 }

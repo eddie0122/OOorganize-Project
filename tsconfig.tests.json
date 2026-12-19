@@ -4,5 +4,6 @@
     "noEmit": true,
     "customConditions": ["source"]
   },
-  "include": ["packages/*/test/**/*.ts", "apps/*/test/**/*.ts", "vitest.config.ts"]
+  "include": ["packages/*/test/**/*.ts", "apps/*/test/**/*.ts", "vitest.config.ts"],
+  "exclude": ["apps/web"]
 }
