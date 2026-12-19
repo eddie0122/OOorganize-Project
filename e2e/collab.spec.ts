@@ -124,6 +124,35 @@ async function waitForAllText(baseURL: string, pageId: string, expected: string[
     .toBe(true);
 }
 
+interface TreeBlock {
+  id: string;
+  type: string;
+  plainText: string;
+  children?: TreeBlock[];
+}
+
+async function getTree(baseURL: string, pageId: string): Promise<TreeBlock[]> {
+  const result = await api<{ blocks: TreeBlock[] }>(
+    baseURL,
+    "GET",
+    `/api/prototype/pages/${pageId}/blocks`,
+  );
+  expect(result.status).toBe(200);
+  return result.json.blocks;
+}
+
+function collectTree(blocks: TreeBlock[]): TreeBlock[] {
+  const result: TreeBlock[] = [];
+  const visit = (list: TreeBlock[]): void => {
+    for (const block of list) {
+      result.push(block);
+      if (block.children) visit(block.children);
+    }
+  };
+  visit(blocks);
+  return result;
+}
+
 test.describe("live prototype collab", () => {
   test("1. two browsers and an HTTP insert survive a server restart", async ({ browser }) => {
     const root = await startCollabServer();
@@ -437,6 +466,222 @@ test.describe("live prototype collab", () => {
       expect(tableChildTexts.sort()).toEqual(["Nested A", "Nested B"]);
       expect(all.find((block) => block.plainText === "Heading candidate")?.type).toBe("heading");
 
+      for (const item of pages) {
+        expect(unexpectedErrors(item.errors, true)).toEqual([]);
+      }
+    } finally {
+      for (const context of contexts) await context.close();
+    }
+  });
+
+  test("7. offline typing and a nested child survive a block moved meanwhile", async ({
+    browser,
+    baseURL,
+  }) => {
+    const url = baseURL ?? "";
+    const pageId = await createPage(url);
+    const setup = await api(url, "POST", `/api/prototype/pages/${pageId}/blocks`, {
+      children: [
+        { type: "paragraph", content: "Parent" },
+        { type: "paragraph", content: "Moved" },
+      ],
+    });
+    expect(setup.status).toBe(200);
+    const contexts = [await browser.newContext(), await browser.newContext()];
+    try {
+      const pages = await Promise.all(
+        contexts.map(async (context) => {
+          const page = await context.newPage();
+          const errors = trackErrors(page);
+          await page.goto(`${url}/prototype/page/${pageId}`);
+          await waitForEditor(page);
+          await waitForText(page, "Parent");
+          await waitForText(page, "Moved");
+          return { page, errors };
+        }),
+      );
+      const [a, b] = pages;
+      if (!a || !b) throw new Error("missing pages");
+
+      await contexts[0]?.setOffline(true);
+      await a.page.getByText("Moved", { exact: true }).click();
+      await a.page.keyboard.press("End");
+      await a.page.keyboard.type(" cat cat");
+      await a.page.keyboard.press("Enter");
+      await a.page.keyboard.press("Tab");
+      await a.page.keyboard.type("child child");
+      await waitForText(a.page, "Moved cat cat");
+      await waitForText(a.page, "child child");
+
+      await b.page.getByText("Moved", { exact: true }).click();
+      await b.page.keyboard.press("Tab");
+      await expect
+        .poll(
+          async () => {
+            const tree = await getTree(url, pageId);
+            const parent = tree.find((block) => block.plainText === "Parent");
+            return (parent?.children ?? []).some((child) => child.plainText === "Moved");
+          },
+          { timeout: 20_000 },
+        )
+        .toBe(true);
+
+      await contexts[0]?.setOffline(false);
+      const ownText = (block: BlockNode) => documentText([{ ...block, children: [] }]);
+      for (const item of pages) {
+        await expect(item.page.getByText("Connected")).toBeVisible({ timeout: 20_000 });
+        for (const text of ["Moved cat cat", "child child"]) {
+          await waitForText(item.page, text, 20_000);
+        }
+        await expect
+          .poll(
+            async () => {
+              const blocks = await getDocument(item.page);
+              const parent = blocks.find((block) => ownText(block) === "Parent");
+              const moved = (parent?.children ?? []).find(
+                (block) => ownText(block) === "Moved cat cat",
+              );
+              const childTexts = (moved?.children ?? [])
+                .map(ownText)
+                .filter((text) => text.length > 0);
+              return childTexts.length === 1 && childTexts[0] === "child child";
+            },
+            { timeout: 20_000 },
+          )
+          .toBe(true);
+        const blocks = await getDocument(item.page);
+        const parent = blocks.find((block) => ownText(block) === "Parent");
+        const moved = (parent?.children ?? []).find((block) => ownText(block) === "Moved cat cat");
+        expect(moved).toBeDefined();
+        const childTexts = (moved?.children ?? []).map(ownText).filter((text) => text.length > 0);
+        expect(childTexts).toEqual(["child child"]);
+        const text = documentText(blocks);
+        expect(text.split("cat cat").length - 1).toBe(1);
+        expect(text.split("Moved").length - 1).toBe(1);
+        expect(text.split("child child").length - 1).toBe(1);
+      }
+      await expect
+        .poll(
+          async () => {
+            const all = collectTree(await getTree(url, pageId));
+            const parent = all.find((block) => block.plainText === "Parent");
+            const moved = (parent?.children ?? []).find(
+              (block) => block.plainText === "Moved cat cat",
+            );
+            const childTexts = (moved?.children ?? [])
+              .map((child) => child.plainText)
+              .filter((text) => text.length > 0);
+            const text = all.map((block) => block.plainText).join("\n");
+            return (
+              childTexts.length === 1 &&
+              childTexts[0] === "child child" &&
+              text.split("cat cat").length - 1 === 1 &&
+              text.split("child child").length - 1 === 1 &&
+              all.filter((block) => block.plainText.includes("Moved")).length === 1
+            );
+          },
+          { timeout: 20_000 },
+        )
+        .toBe(true);
+      for (const item of pages) {
+        expect(unexpectedErrors(item.errors, true)).toEqual([]);
+      }
+    } finally {
+      for (const context of contexts) await context.close();
+    }
+  });
+
+  test("8. an offline move of a block typed in online recovers with roles swapped", async ({
+    browser,
+    baseURL,
+  }) => {
+    const url = baseURL ?? "";
+    const pageId = await createPage(url);
+    const setup = await api(url, "POST", `/api/prototype/pages/${pageId}/blocks`, {
+      children: [
+        { type: "paragraph", content: "Parent" },
+        { type: "paragraph", content: "Moved" },
+      ],
+    });
+    expect(setup.status).toBe(200);
+    const contexts = [await browser.newContext(), await browser.newContext()];
+    try {
+      const pages = await Promise.all(
+        contexts.map(async (context) => {
+          const page = await context.newPage();
+          const errors = trackErrors(page);
+          await page.goto(`${url}/prototype/page/${pageId}`);
+          await waitForEditor(page);
+          await waitForText(page, "Parent");
+          await waitForText(page, "Moved");
+          return { page, errors };
+        }),
+      );
+      const [a, b] = pages;
+      if (!a || !b) throw new Error("missing pages");
+      const ownText = (block: BlockNode) => documentText([{ ...block, children: [] }]);
+
+      await contexts[1]?.setOffline(true);
+      await b.page.getByText("Moved", { exact: true }).click();
+      await b.page.keyboard.press("Tab");
+      await expect
+        .poll(
+          async () => {
+            const blocks = await getDocument(b.page);
+            const parent = blocks.find((block) => ownText(block) === "Parent");
+            return (parent?.children ?? []).some((child) => ownText(child) === "Moved");
+          },
+          { timeout: 10_000 },
+        )
+        .toBe(true);
+
+      await a.page.getByText("Moved", { exact: true }).click();
+      await a.page.keyboard.press("End");
+      await a.page.keyboard.type(" cat cat");
+      await waitForAllText(url, pageId, ["Moved cat cat"]);
+
+      await contexts[1]?.setOffline(false);
+      for (const item of pages) {
+        await expect(item.page.getByText("Connected")).toBeVisible({ timeout: 20_000 });
+        for (const text of ["Moved cat cat"]) {
+          await waitForText(item.page, text, 20_000);
+        }
+        await expect
+          .poll(
+            async () => {
+              const blocks = await getDocument(item.page);
+              const parent = blocks.find((block) => ownText(block) === "Parent");
+              return (parent?.children ?? []).some((block) => ownText(block) === "Moved cat cat");
+            },
+            { timeout: 20_000 },
+          )
+          .toBe(true);
+        const blocks = await getDocument(item.page);
+        const parent = blocks.find((block) => ownText(block) === "Parent");
+        const moved = (parent?.children ?? []).find((block) => ownText(block) === "Moved cat cat");
+        expect(moved).toBeDefined();
+        const text = documentText(blocks);
+        expect(text.split("cat cat").length - 1).toBe(1);
+        expect(text.split("Moved").length - 1).toBe(1);
+      }
+      await expect
+        .poll(
+          async () => {
+            const all = collectTree(await getTree(url, pageId));
+            const parent = all.find((block) => block.plainText === "Parent");
+            const moved = (parent?.children ?? []).find(
+              (block) => block.plainText === "Moved cat cat",
+            );
+            const text = all.map((block) => block.plainText).join("\n");
+            return (
+              moved !== undefined &&
+              text.split("cat cat").length - 1 === 1 &&
+              all.filter((block) => block.plainText.includes("Moved")).length === 1
+            );
+          },
+          { timeout: 20_000 },
+        )
+        .toBe(true);
       for (const item of pages) {
         expect(unexpectedErrors(item.errors, true)).toEqual([]);
       }

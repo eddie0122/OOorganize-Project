@@ -285,6 +285,274 @@ async function loadServerDoc(server: TestServer, pageId: string): Promise<Y.Doc>
   return doc;
 }
 
+class ReplayProvider extends HocuspocusProvider {
+  replayUpdates: Uint8Array[] = [];
+
+  override startSync(): void {
+    const updates = this.replayUpdates;
+    if (updates.length > 0) {
+      this.replayUpdates = [];
+      const merged = updates.length === 1 ? updates[0] : Y.mergeUpdates(updates);
+      if (merged) {
+        super.documentUpdateHandler(merged, "replay");
+      }
+    }
+    super.startSync();
+    if (updates.length > 0) {
+      this.incrementUnsyncedChanges();
+    }
+  }
+}
+
+async function waitForSynced(provider: HocuspocusProvider): Promise<void> {
+  if (provider.isSynced) {
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Timed out waiting for sync")), 8000);
+    const onSynced = ({ state }: { state: boolean }) => {
+      if (!state) return;
+      clearTimeout(timer);
+      provider.off("synced", onSynced);
+      provider.off("authenticationFailed", onFailed);
+      resolve();
+    };
+    const onFailed = ({ reason }: { reason: string }) => {
+      clearTimeout(timer);
+      provider.off("synced", onSynced);
+      provider.off("authenticationFailed", onFailed);
+      reject(new Error(`Authentication failed: ${reason}`));
+    };
+    provider.on("synced", onSynced);
+    provider.on("authenticationFailed", onFailed);
+  });
+}
+
+async function goOffline(client: Client): Promise<void> {
+  client.provider.configuration.websocketProvider.disconnect();
+  await waitFor(
+    () =>
+      client.provider.configuration.websocketProvider.status === WebSocketStatus.Disconnected
+        ? true
+        : undefined,
+    5000,
+    "client to disconnect",
+  );
+}
+
+function captureUpdates(
+  doc: Y.Doc,
+  provider: HocuspocusProvider,
+): { updates: Uint8Array[]; stop(): void } {
+  const updates: Uint8Array[] = [];
+  const listener = (update: Uint8Array, origin: unknown) => {
+    if (origin !== provider) {
+      updates.push(update);
+    }
+  };
+  doc.on("update", listener);
+  return {
+    updates,
+    stop() {
+      doc.off("update", listener);
+    },
+  };
+}
+
+async function reconnectWithUpdates(
+  port: number,
+  pageId: string,
+  client: Client,
+  updates: Uint8Array[],
+): Promise<Client> {
+  client.provider.destroy();
+  const doc = client.doc;
+  const provider = new ReplayProvider({
+    url: `ws://127.0.0.1:${port}/collab`,
+    name: pageId,
+    document: doc,
+  });
+  provider.replayUpdates = updates;
+  const replacement: Client = {
+    provider,
+    doc,
+    close() {
+      provider.destroy();
+      doc.destroy();
+    },
+  };
+  const index = clients.indexOf(client);
+  if (index >= 0) {
+    clients[index] = replacement;
+  } else {
+    clients.push(replacement);
+  }
+  await waitForSynced(provider);
+  return replacement;
+}
+
+async function closeClient(client: Client): Promise<void> {
+  const index = clients.indexOf(client);
+  if (index >= 0) {
+    clients.splice(index, 1);
+  }
+  client.close();
+}
+
+async function closeServer(server: TestServer): Promise<void> {
+  const index = served.indexOf(server);
+  if (index >= 0) {
+    served.splice(index, 1);
+  }
+  await server.close();
+}
+
+function findBlockElement(doc: Y.Doc, id: string): Y.XmlElement {
+  const walk = (container: Y.XmlFragment | Y.XmlElement): Y.XmlElement | null => {
+    for (const child of container.toArray()) {
+      if (!(child instanceof Y.XmlElement)) continue;
+      if (child.nodeName === "blockContainer" && child.getAttribute("id") === id) {
+        return child;
+      }
+      const found = walk(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  const found = walk(doc.getXmlFragment(DOCUMENT_FRAGMENT));
+  if (!found) {
+    throw new Error(`No block element ${id}`);
+  }
+  return found;
+}
+
+function firstXmlText(element: Y.XmlElement): Y.XmlText | null {
+  for (const child of element.toArray()) {
+    if (child instanceof Y.XmlText) return child;
+    if (child instanceof Y.XmlElement) {
+      const found = firstXmlText(child);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function typeInto(doc: Y.Doc, id: string, text: string, origin: unknown): void {
+  const block = findBlockElement(doc, id);
+  let target = firstXmlText(block);
+  if (!target) {
+    const content = block
+      .toArray()
+      .find(
+        (child): child is Y.XmlElement =>
+          child instanceof Y.XmlElement && child.nodeName === "paragraph",
+      );
+    if (!content) throw new Error(`No editable content in block ${id}`);
+    target = new Y.XmlText();
+    const textNode = target;
+    doc.transact(() => content.insert(0, [textNode]), origin);
+  }
+  const targetText = target;
+  doc.transact(() => {
+    targetText.insert(targetText.length, text);
+  }, origin);
+}
+
+function moveTopLevelToEnd(doc: Y.Doc, id: string, origin: unknown): void {
+  const group = doc
+    .getXmlFragment(DOCUMENT_FRAGMENT)
+    .toArray()
+    .find(
+      (child): child is Y.XmlElement =>
+        child instanceof Y.XmlElement && child.nodeName === "blockGroup",
+    );
+  if (!group) throw new Error("No blockGroup");
+  const children = group.toArray();
+  const source = children.find(
+    (child): child is Y.XmlElement =>
+      child instanceof Y.XmlElement &&
+      child.nodeName === "blockContainer" &&
+      child.getAttribute("id") === id,
+  );
+  if (!source) throw new Error(`No top-level block ${id}`);
+  const index = children.indexOf(source);
+  const clone = source.clone();
+  doc.transact(() => {
+    group.delete(index, 1);
+    group.insert(group.length, [clone]);
+  }, origin);
+}
+
+function moveIntoParent(doc: Y.Doc, id: string, parentId: string, origin: unknown): void {
+  const source = findBlockElement(doc, id);
+  const clone = source.clone();
+  const parent = findBlockElement(doc, parentId);
+  const sourceParent = source.parent;
+  if (!(sourceParent instanceof Y.XmlElement)) {
+    throw new Error("Source has no parent element");
+  }
+  const siblings = sourceParent.toArray();
+  const index = siblings.indexOf(source);
+  if (index < 0) throw new Error("Source not in parent");
+  doc.transact(() => {
+    sourceParent.delete(index, 1);
+    let group = parent
+      .toArray()
+      .find(
+        (child): child is Y.XmlElement =>
+          child instanceof Y.XmlElement && child.nodeName === "blockGroup",
+      );
+    if (!group) {
+      group = new Y.XmlElement("blockGroup");
+      parent.insert(parent.length, [group]);
+    }
+    group.insert(group.length, [clone]);
+  }, origin);
+}
+
+interface HttpBlockNode {
+  id: string;
+  parentBlockId: string | null;
+  plainText: string;
+  children?: HttpBlockNode[];
+}
+
+function flattenHttpBlocks(blocks: unknown): HttpBlockNode[] {
+  if (!Array.isArray(blocks)) return [];
+  const result: HttpBlockNode[] = [];
+  const visit = (list: unknown[]): void => {
+    for (const item of list) {
+      if (typeof item !== "object" || item === null) continue;
+      const node = item as HttpBlockNode;
+      result.push(node);
+      if (Array.isArray(node.children)) visit(node.children);
+    }
+  };
+  visit(blocks);
+  return result;
+}
+
+async function setupRecoveryPage(
+  server: TestServer,
+  texts: string[],
+): Promise<{ pageId: string; ids: Map<string, string> }> {
+  const pageId = await createPage(server);
+  const inserted = await api(server, "POST", `/api/prototype/pages/${pageId}/blocks`, {
+    children: texts.map((content) => ({ type: "paragraph", content })),
+  });
+  expect(inserted.status).toBe(200);
+  const tree = await api(server, "GET", `/api/prototype/pages/${pageId}/blocks`);
+  expect(tree.status).toBe(200);
+  const ids = new Map<string, string>();
+  for (const node of flattenHttpBlocks(tree.json?.blocks)) {
+    ids.set(node.plainText, node.id);
+  }
+  for (const text of texts) {
+    if (!ids.has(text)) throw new Error(`Missing setup block ${text}`);
+  }
+  return { pageId, ids };
+}
+
 const served: TestServer[] = [];
 const clients: Client[] = [];
 
@@ -1395,4 +1663,228 @@ describe("prototype documents and HTTP writes", () => {
       warnSpy.mockRestore();
     }
   }, 30_000);
+
+  it("21. recovers typing in a block moved meanwhile for both clients, HTTP and a restart", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ooorganize-recovery-test-"));
+    const webDir = join(root, "web");
+    await mkdir(webDir, { recursive: true });
+    await writeFile(join(webDir, "index.html"), INDEX_HTML);
+    const dataDir = join(root, "data");
+    const server = await makeServer({ root, webDir, dataDir, keepFiles: true });
+    const { pageId, ids } = await setupRecoveryPage(server, ["Parent", "Moved", "Tail"]);
+    const parentId = ids.get("Parent") ?? "";
+    const movedId = ids.get("Moved") ?? "";
+    const a = await makeClient(server.port, pageId);
+    const b = await makeClient(server.port, pageId);
+    await waitFor(
+      () => (projectBlocks(b.doc).some((row) => row.id === movedId) ? true : undefined),
+      5000,
+      "setup to reach client B",
+    );
+
+    await goOffline(b);
+    const captured = captureUpdates(b.doc, b.provider);
+    typeInto(b.doc, movedId, " cat cat", "client-b");
+    captured.stop();
+    expect(captured.updates.length).toBeGreaterThan(0);
+
+    moveIntoParent(a.doc, movedId, parentId, "client-a");
+    await waitFor(
+      () => (a.provider.unsyncedChanges === 0 ? true : undefined),
+      5000,
+      "move to reach the server",
+    );
+    const b2 = await reconnectWithUpdates(server.port, pageId, b, captured.updates);
+
+    const movedTextIsRecovered = (doc: Y.Doc): boolean => {
+      const rows = projectBlocks(doc);
+      const matches = rows.filter((row) => row.plainText.includes("cat cat"));
+      const row = matches[0];
+      return (
+        matches.length === 1 &&
+        row?.id === movedId &&
+        row.plainText === "Moved cat cat" &&
+        row.parentBlockId === parentId
+      );
+    };
+    await waitFor(
+      () => (movedTextIsRecovered(a.doc) && movedTextIsRecovered(b2.doc) ? true : undefined),
+      15_000,
+      "both clients to show the recovered text in the moved block",
+    );
+    const http = await api(server, "GET", `/api/prototype/pages/${pageId}/blocks`);
+    expect(http.status).toBe(200);
+    const httpMatches = flattenHttpBlocks(http.json?.blocks).filter((node) =>
+      node.plainText.includes("cat cat"),
+    );
+    expect(httpMatches).toHaveLength(1);
+    expect(httpMatches[0]?.id).toBe(movedId);
+    expect(httpMatches[0]?.plainText).toBe("Moved cat cat");
+    expect(httpMatches[0]?.parentBlockId).toBe(parentId);
+
+    await closeClient(a);
+    await closeClient(b2);
+    await closeServer(server);
+
+    const restarted = await makeServer({ root, webDir, dataDir, keepFiles: true });
+    const c = await makeClient(restarted.port, pageId);
+    await waitFor(
+      () => (movedTextIsRecovered(c.doc) ? true : undefined),
+      10_000,
+      "recovered text to survive a server restart",
+    );
+    const afterRestart = await api(restarted, "GET", `/api/prototype/pages/${pageId}/blocks`);
+    expect(afterRestart.status).toBe(200);
+    const restartedMatches = flattenHttpBlocks(afterRestart.json?.blocks).filter((node) =>
+      node.plainText.includes("cat cat"),
+    );
+    expect(restartedMatches).toHaveLength(1);
+    expect(restartedMatches[0]?.plainText).toBe("Moved cat cat");
+    expect(restartedMatches[0]?.parentBlockId).toBe(parentId);
+
+    await closeClient(c);
+    await closeServer(restarted);
+    await rm(root, { recursive: true, force: true });
+  }, 60_000);
+
+  it("22. recovers a block added inside a block that was moved meanwhile", async () => {
+    const server = await makeServer();
+    const { pageId, ids } = await setupRecoveryPage(server, ["Parent", "Moved", "Tail"]);
+    const movedId = ids.get("Moved") ?? "";
+    const a = await makeClient(server.port, pageId);
+    const b = await makeClient(server.port, pageId);
+    await waitFor(
+      () => (projectBlocks(b.doc).some((row) => row.id === movedId) ? true : undefined),
+      5000,
+      "setup to reach client B",
+    );
+
+    await goOffline(b);
+    const captured = captureUpdates(b.doc, b.provider);
+    const inserted = insertBlocks(
+      b.doc,
+      [{ type: "paragraph", content: "child cat" }],
+      { parentId: movedId },
+      "client-b",
+    );
+    const childId = inserted[0]?.id ?? "";
+    captured.stop();
+    expect(childId).not.toBe("");
+
+    moveTopLevelToEnd(a.doc, movedId, "client-a");
+    await waitFor(
+      () => (a.provider.unsyncedChanges === 0 ? true : undefined),
+      5000,
+      "move to reach the server",
+    );
+    const b2 = await reconnectWithUpdates(server.port, pageId, b, captured.updates);
+
+    const childIsRecovered = (doc: Y.Doc): boolean => {
+      const rows = projectBlocks(doc);
+      const children = rows.filter((row) => row.parentBlockId === movedId);
+      return (
+        children.length === 1 &&
+        children[0]?.id === childId &&
+        children[0]?.plainText === "child cat"
+      );
+    };
+    await waitFor(
+      () => (childIsRecovered(a.doc) && childIsRecovered(b2.doc) ? true : undefined),
+      15_000,
+      "both clients to show the recovered child block",
+    );
+    const http = await api(server, "GET", `/api/prototype/pages/${pageId}/blocks`);
+    expect(http.status).toBe(200);
+    const movedNode = flattenHttpBlocks(http.json?.blocks).find((node) => node.id === movedId);
+    expect(movedNode?.children?.map((child) => child.id)).toEqual([childId]);
+    expect(movedNode?.children?.[0]?.plainText).toBe("child cat");
+  }, 40_000);
+
+  it("23. recovers typing that reached the server before a stale move arrived", async () => {
+    const server = await makeServer();
+    const { pageId, ids } = await setupRecoveryPage(server, ["Parent", "Moved", "Tail"]);
+    const parentId = ids.get("Parent") ?? "";
+    const movedId = ids.get("Moved") ?? "";
+    const a = await makeClient(server.port, pageId);
+    const b = await makeClient(server.port, pageId);
+    await waitFor(
+      () => (projectBlocks(b.doc).some((row) => row.id === movedId) ? true : undefined),
+      5000,
+      "setup to reach client B",
+    );
+
+    await goOffline(b);
+    const captured = captureUpdates(b.doc, b.provider);
+    typeInto(a.doc, movedId, " cat cat", "client-a");
+    await waitFor(
+      () => (a.provider.unsyncedChanges === 0 ? true : undefined),
+      5000,
+      "typing to reach the server",
+    );
+    moveIntoParent(b.doc, movedId, parentId, "client-b");
+    captured.stop();
+
+    const b2 = await reconnectWithUpdates(server.port, pageId, b, captured.updates);
+    const movedTextIsRecovered = (doc: Y.Doc): boolean => {
+      const rows = projectBlocks(doc);
+      const matches = rows.filter((row) => row.plainText.includes("cat cat"));
+      const row = matches[0];
+      return (
+        matches.length === 1 &&
+        row?.id === movedId &&
+        row.plainText === "Moved cat cat" &&
+        row.parentBlockId === parentId
+      );
+    };
+    await waitFor(
+      () => (movedTextIsRecovered(a.doc) && movedTextIsRecovered(b2.doc) ? true : undefined),
+      15_000,
+      "both clients to show recovered typing after the move",
+    );
+    const http = await api(server, "GET", `/api/prototype/pages/${pageId}/blocks`);
+    expect(http.status).toBe(200);
+    const httpMatches = flattenHttpBlocks(http.json?.blocks).filter((node) =>
+      node.plainText.includes("cat cat"),
+    );
+    expect(httpMatches).toHaveLength(1);
+    expect(httpMatches[0]?.id).toBe(movedId);
+    expect(httpMatches[0]?.parentBlockId).toBe(parentId);
+  }, 40_000);
+
+  it("24. keeps a block deleted by an HTTP mutate while an offline client types in it", async () => {
+    const server = await makeServer();
+    const { pageId, ids } = await setupRecoveryPage(server, ["Parent", "Moved", "Tail"]);
+    const movedId = ids.get("Moved") ?? "";
+    const b = await makeClient(server.port, pageId);
+    await waitFor(
+      () => (projectBlocks(b.doc).some((row) => row.id === movedId) ? true : undefined),
+      5000,
+      "setup to reach client B",
+    );
+
+    await goOffline(b);
+    const captured = captureUpdates(b.doc, b.provider);
+    typeInto(b.doc, movedId, " cat cat", "client-b");
+    captured.stop();
+    expect(captured.updates.length).toBeGreaterThan(0);
+
+    const deleted = await api(server, "DELETE", `/api/prototype/pages/${pageId}/blocks/${movedId}`);
+    expect(deleted.status).toBe(200);
+    const b2 = await reconnectWithUpdates(server.port, pageId, b, captured.updates);
+    await waitFor(
+      () => {
+        const rows = projectBlocks(b2.doc);
+        return rows.some((row) => row.id === movedId || row.plainText.includes("cat cat"))
+          ? undefined
+          : true;
+      },
+      10_000,
+      "deleted block to stay deleted on the reconnected client",
+    );
+    const http = await api(server, "GET", `/api/prototype/pages/${pageId}/blocks`);
+    expect(http.status).toBe(200);
+    const httpNodes = flattenHttpBlocks(http.json?.blocks);
+    expect(httpNodes.some((node) => node.id === movedId)).toBe(false);
+    expect(httpNodes.some((node) => node.plainText.includes("cat cat"))).toBe(false);
+  }, 40_000);
 });

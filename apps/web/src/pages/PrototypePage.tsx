@@ -1,9 +1,10 @@
-import { HocuspocusProvider, WebSocketStatus } from "@hocuspocus/provider";
+import { WebSocketStatus } from "@hocuspocus/provider";
 import { canonicalUuid, installMergeRepair } from "@ooorganize/editor";
 import { useEffect, useMemo, useState } from "react";
 import { useParams } from "react-router";
 import * as Y from "yjs";
 import { PageEditor } from "../editor/PageEditor.js";
+import { PageProvider } from "../live/PageProvider.js";
 import styles from "./PrototypePage.module.css";
 
 type Phase = "connecting" | "connected" | "reconnecting" | "not-found";
@@ -17,7 +18,7 @@ const PHASE_TEXT: Record<Phase, string> = {
 
 interface LiveSession {
   doc: Y.Doc;
-  provider: HocuspocusProvider;
+  provider: PageProvider;
 }
 
 /** Live prototype page: syncs one Y.Doc with the server and mounts the editor after the first sync. */
@@ -36,7 +37,7 @@ export default function PrototypePage() {
     const stopMergeRepair = installMergeRepair(doc);
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${protocol}//${window.location.host}/collab`;
-    const provider = new HocuspocusProvider({ name: documentName, document: doc, url });
+    const provider = new PageProvider({ name: documentName, document: doc, url });
     let merged = false;
 
     const onSynced = ({ state }: { state: boolean }) => {

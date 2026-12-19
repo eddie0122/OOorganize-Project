@@ -9,6 +9,7 @@ import {
   workspaces,
 } from "@ooorganize/db";
 import {
+  applyUpdateWithRecovery,
   createInitialDocument,
   installMergeRepair,
   type ProjectedBlock,
@@ -149,6 +150,31 @@ export class PageDocuments {
       // PageDocuments runs the real debounced save with the same 1 s / 5 s bounds.
       debounce: DEBOUNCE_MS,
       maxDebounce: MAX_DEBOUNCE_MS,
+      // Recovery reads deleted items and the edits that were made inside them,
+      // so the server must keep deleted content instead of garbage-collecting it.
+      yDocOptions: { gc: false, gcFilter: () => true },
+      beforeSync: ({ type, payload, document, connection }) => {
+        // SyncStep1 (a state vector) is not an update. Updates (SyncStep2 and
+        // Update) are applied here with recovery before Hocuspocus applies
+        // them; applying the same update twice changes nothing in Yjs.
+        if (type === 1 || type === 2) {
+          if (!connection.readOnly) {
+            try {
+              applyUpdateWithRecovery(document as unknown as Y.Doc, payload, {
+                source: "connection",
+                connection,
+              });
+            } catch (error) {
+              const summary = summarizeSaveError(error);
+              this.logger.warn(
+                { pageId: document.name, message: summary.message },
+                "Failed to recover concurrent edits",
+              );
+            }
+          }
+        }
+        return Promise.resolve();
+      },
       onAuthenticate: async ({ documentName }) => {
         if (this.closing) {
           throw new Error("Server is closing.");
