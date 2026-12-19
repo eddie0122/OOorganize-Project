@@ -1,0 +1,17 @@
+.editor {
+  min-width: 0;
+}
+
+.editor :global(.bn-root) {
+  --bn-font-family-default: var(--font-ui);
+}
+
+.editor :global(.bn-editor) {
+  padding: 0;
+  background-color: transparent;
+  color: var(--color-text);
+}
+
+.editor :global(.bn-block-outer) {
+  min-width: 0;
+}

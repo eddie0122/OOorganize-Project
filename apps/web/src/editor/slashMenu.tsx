@@ -1,0 +1,135 @@
+import { filterSuggestionItems, insertOrUpdateBlockForSlashMenu } from "@blocknote/core";
+import {
+  type DefaultReactSuggestionItem,
+  getDefaultReactSlashMenuItems,
+  SuggestionMenuController,
+} from "@blocknote/react";
+import type { editorSchema } from "@ooorganize/editor";
+
+type Editor = typeof editorSchema.BlockNoteEditor;
+
+function ColumnIcon({ count }: { count: number }) {
+  const width = 18;
+  const gap = 2;
+  const columnWidth = (width - gap * (count - 1)) / count;
+  const slots = count === 2 ? [0, 1] : [0, 1, 2];
+  return (
+    <svg
+      width={width}
+      height={18}
+      viewBox="0 0 18 18"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {slots.map((slot) => (
+        <rect
+          key={slot}
+          x={slot * (columnWidth + gap)}
+          y="2"
+          width={columnWidth}
+          height="14"
+          rx="1.5"
+        />
+      ))}
+    </svg>
+  );
+}
+
+function findAncestor(editor: Editor, blockId: string, type: "column" | "columnList") {
+  let parent = editor.getParentBlock(blockId);
+  while (parent) {
+    if (parent.type === type) {
+      return parent;
+    }
+    parent = editor.getParentBlock(parent.id);
+  }
+  return undefined;
+}
+
+function focusFirstColumn(editor: Editor, columnListId: string): void {
+  const list = editor.getBlock(columnListId);
+  if (list?.type !== "columnList") {
+    return;
+  }
+  const firstColumn = list.children[0];
+  if (firstColumn?.type !== "column") {
+    return;
+  }
+  const firstBlock = firstColumn.children[0];
+  if (firstBlock) {
+    editor.setTextCursorPosition(firstBlock.id, "start");
+  }
+}
+
+function insertColumns(editor: Editor, count: number): void {
+  const block = {
+    type: "columnList" as const,
+    children: Array.from({ length: count }, () => ({
+      type: "column" as const,
+      props: { widthRatio: 1 },
+      children: [{ type: "paragraph" as const, content: "" }],
+    })),
+  };
+
+  const current = editor.getTextCursorPosition().block;
+  const enclosingColumnList = findAncestor(editor, current.id, "columnList");
+  const insideColumn = findAncestor(editor, current.id, "column") !== undefined;
+
+  let insertedId: string | undefined;
+  if (insideColumn) {
+    // A column only accepts regular blocks, not another columnList. Insert
+    // the new layout after the whole column list that contains the cursor.
+    if (enclosingColumnList) {
+      insertedId = editor.insertBlocks([block], enclosingColumnList.id, "after")[0]?.id;
+    }
+  } else if (current.children.length > 0) {
+    // Converting the block in place would replace its children.
+    insertedId = editor.insertBlocks([block], current.id, "after")[0]?.id;
+  } else {
+    insertedId = insertOrUpdateBlockForSlashMenu(editor, block).id;
+  }
+
+  if (insertedId) {
+    focusFirstColumn(editor, insertedId);
+  }
+}
+
+/** The default slash menu plus the two column layouts. */
+export function getSlashMenuItems(editor: Editor): DefaultReactSuggestionItem[] {
+  const columnItems: DefaultReactSuggestionItem[] = [
+    {
+      title: "2 columns",
+      subtext: "Insert two side-by-side columns",
+      aliases: ["column", "columns", "2 columns", "2단", "두 단", "단"],
+      group: "Columns",
+      icon: <ColumnIcon count={2} />,
+      onItemClick: () => insertColumns(editor, 2),
+    },
+    {
+      title: "3 columns",
+      subtext: "Insert three side-by-side columns",
+      aliases: ["column", "columns", "3 columns", "3단", "세 단", "단"],
+      group: "Columns",
+      icon: <ColumnIcon count={3} />,
+      onItemClick: () => insertColumns(editor, 3),
+    },
+  ];
+
+  return [...getDefaultReactSlashMenuItems(editor), ...columnItems];
+}
+
+/** The slash menu controller used in place of BlockNote's default menu. */
+export function EditorSlashMenu({ editor }: { editor: Editor }) {
+  return (
+    <SuggestionMenuController
+      triggerCharacter="/"
+      shouldOpen={(transaction) =>
+        !transaction.selection.$from.parent.type.isInGroup("tableContent")
+      }
+      getItems={async (query) => filterSuggestionItems(getSlashMenuItems(editor), query)}
+    />
+  );
+}

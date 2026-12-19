@@ -2,6 +2,12 @@
  * Base element styles. Every color comes from the tokens in tokens.css.
  */
 
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
 html,
 body,
 #root {

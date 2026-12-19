@@ -1,0 +1,39 @@
+.columns :global(.oo-column-list) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.columns :global(.oo-column-list-slot) {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.columns :global(.oo-column) {
+  display: flex;
+  flex-direction: column;
+  flex-grow: var(--oo-width-ratio, 1);
+  flex-basis: 0;
+  min-width: 0;
+}
+
+.columns :global(.oo-column-slot) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+@media (max-width: 767px) {
+  .columns :global(.oo-column-list-slot) {
+    flex-direction: column;
+  }
+
+  .columns :global(.oo-column) {
+    flex-basis: auto;
+    flex-grow: 0;
+    width: 100%;
+  }
+}

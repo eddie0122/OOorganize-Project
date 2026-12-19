@@ -17,7 +17,7 @@ OOorganize is a planned self-hosted workspace that will work like Notion: nested
 
 ## Folder layout
 
-The workspace scaffold, `apps/web`, `apps/server`, `packages/core` and `packages/db` exist today. Every other folder is planned.
+The workspace scaffold, `apps/web`, `apps/server`, `packages/core`, `packages/db` and `packages/editor` exist today. Every other folder is planned.
 
 ```
 apps/server          exists    today: config, health check, error format, serves the web app; planned: REST, realtime, jobs
@@ -26,7 +26,7 @@ apps/runner          planned   runs plugin Workers, isolated from the server
 apps/desktop         planned   Electron shell
 packages/core        exists    today: newId, parseId; planned: domain services and the single permission check
 packages/db          exists    Drizzle schema, migrations, Postgres and PGlite drivers
-packages/editor      planned   block schema shared by web and server
+packages/editor      exists    block schema shared by web and server; BlockNote defaults plus our own columns
 packages/notion-api  planned   API types, validation, version adapters
 packages/markdown    planned   Notion-flavored Markdown conversion
 packages/formula     planned   formula parser and evaluator
@@ -35,7 +35,7 @@ packages/cli         planned   `oo` command
 
 ## Rules that are expensive to change later
 
-These rules describe the planned system. Beyond the workspace scaffold, `apps/web`, `apps/server`, `packages/core` (`newId`, `parseId`) and `packages/db`, none of it is built yet.
+These rules describe the planned system. Beyond the workspace scaffold, `apps/web`, `apps/server`, `packages/core` (`newId`, `parseId`), `packages/db` and the prototype editor schema in `packages/editor`, none of it is built yet.
 
 ### 1. The data model follows Notion's API objects
 
@@ -112,3 +112,22 @@ In both paths the Yjs document changes first and the `blocks` table second. Edit
 - Packages expose a `source` export condition that points at `src/`. Tests and development resolve TypeScript source through this condition, so tests run without a build.
 - SQL must work on both Postgres 17 and PGlite. Do not rely on one driver behaving differently from the other.
 - Browser code must not use `crypto.randomUUID`. Browsers only offer it on HTTPS and localhost, and the app must work on plain-HTTP LAN addresses. Build UUID v4 values from `crypto.getRandomValues` instead.
+
+## Editor findings
+
+The prototype editor at `/prototype/editor` uses BlockNote core 0.58 through `packages/editor` and the Mantine view in `apps/web`. Its schema is BlockNote's default blocks plus `columnList` and `column` layout blocks written from scratch on the public layout-block API; no `@blocknote/xl-*` package is used.
+
+What works:
+
+- **Stable block ids:** BlockNote generates UUID v4 ids with lib0, including without HTTPS or `crypto.randomUUID`. Copy and paste gives the pasted block a new id and keeps the original id.
+- **Columns:** `columnList` (`layoutOnly`, `children: { allow: ["column"], min: 2 }`) and `column` (`layoutOnly`, `children: { allow: "blocks", exclude: ["columnList"] }`, `placeable: "namedOnly"`, numeric `widthRatio` prop) render side by side at desktop widths and stack below 768 px. The slash menu inserts two or three empty columns and puts the cursor in the first; from inside a column it inserts the new layout after the enclosing column list, and on an empty block with children it inserts after that block so no children are lost. Deleting a column's content and then the column dissolves the layout into normal blocks without losing the other column's text. Moving a block into a column with the side-menu drag handle works.
+- **Toggles:** BlockNote's `toggleListItem` and toggleable `heading` work inside columns. Children collapse and expand, and three levels of nested toggles round-trip through Yjs.
+- **IME typing:** Korean, Japanese and Chinese composition works in paragraphs and inside columns without duplicated or lost characters, and Enter while composing does not split the block.
+- **Undo and redo:** Inserting columns is undoable and redoable through the Yjs undo extension.
+
+Workarounds and limits:
+
+- `withCollaboration` hard-codes an initial paragraph with the placeholder id `initialBlockId`. The prototype installs `CollaborationExtension` directly with the built-in history extension disabled so the first paragraph gets a normal UUID v4 id; this also keeps Yjs undo/redo.
+- Columns are a prototype layout, not a full column editor: there is no drag-to-create or drop-beside-another-block-to-create-columns, no column resizing, and no inserting or removing a column through the UI. A `columnList` with fewer than two columns dissolves.
+- BlockNote 0.58's published type declarations are not compatible with `exactOptionalPropertyTypes`, so that flag is disabled in the three TypeScript configs that compile editor or BlockNote-consuming code (`packages/editor`, `apps/web` and the tests config); the base config keeps it on.
+- The prototype route is a local `Y.Doc` only; live editing, persistence, page loading and comments are not part of this task.
