@@ -6,6 +6,7 @@ import { NotFoundPage } from "./pages/NotFoundPage.js";
 import { PagePlaceholder } from "./pages/PagePlaceholder.js";
 
 const PrototypeEditorPage = lazy(() => import("./pages/PrototypeEditorPage.js"));
+const PrototypePage = lazy(() => import("./pages/PrototypePage.js"));
 
 export function App() {
   return (
@@ -18,6 +19,14 @@ export function App() {
           element={
             <Suspense fallback={<p>Loading editor…</p>}>
               <PrototypeEditorPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="prototype/page/:pageId"
+          element={
+            <Suspense fallback={<p>Loading editor…</p>}>
+              <PrototypePage />
             </Suspense>
           }
         />

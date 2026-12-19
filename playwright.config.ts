@@ -27,6 +27,8 @@ const port = process.env.OO_E2E_PORT ? Number(process.env.OO_E2E_PORT) : findFre
 process.env.OO_E2E_PORT = String(port);
 const baseURL = `http://127.0.0.1:${port}`;
 const e2eDist = fileURLToPath(new URL("node_modules/.cache/oo-e2e-web", import.meta.url));
+const e2eData = fileURLToPath(new URL("node_modules/.cache/oo-e2e-data", import.meta.url));
+const builtServerEntry = fileURLToPath(new URL("apps/server/dist/main.js", import.meta.url));
 
 export default defineConfig({
   testDir: "./e2e",
@@ -46,9 +48,12 @@ export default defineConfig({
   },
   webServer: {
     command:
-      `rm -rf "${e2eDist}" && ` +
+      `rm -rf "${e2eDist}" "${e2eData}" && ` +
+      `pnpm --filter @ooorganize/server... build && ` +
       `VITE_E2E=1 pnpm --filter @ooorganize/web exec vite build --outDir "${e2eDist}" --emptyOutDir --logLevel warn && ` +
-      `pnpm --filter @ooorganize/web exec vite preview --outDir "${e2eDist}" --host 127.0.0.1 --port ${port} --strictPort --logLevel warn`,
+      `OO_HOST=127.0.0.1 OO_PORT=${port} OO_DATA_DIR="${e2eData}" OO_WEB_DIR="${e2eDist}" ` +
+      `OO_LOG_LEVEL=warn OO_PROTOTYPE=1 ` +
+      `node "${builtServerEntry}"`,
     url: baseURL,
     reuseExistingServer: false,
     timeout: 120_000,

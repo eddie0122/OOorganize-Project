@@ -1,3 +1,23 @@
 export { columnConfig, columnListConfig } from "./columns.js";
+export { canonicalUuid, deterministicUuid, newUuid } from "./ids.js";
+export { installMergeRepair, repairStructure } from "./mergeRepair.js";
+export {
+  BlockNotFoundError,
+  type BlockUpdate,
+  type InsertOptions,
+  InvalidBlockError,
+  insertBlocks,
+  removeBlock,
+  repairBlockIds,
+  updateBlock,
+} from "./mutations.js";
+export {
+  blockIds,
+  createInitialDocument,
+  type ProjectedBlock,
+  type ProjectedBlockData,
+  projectBlocks,
+} from "./project.js";
+export { sanitizeText, sanitizeValue } from "./sanitize.js";
 export { type EditorBlock, type EditorPartialBlock, editorSchema } from "./schema.js";
 export { blocksToYDoc, DOCUMENT_FRAGMENT, yDocToBlocks } from "./yjs.js";

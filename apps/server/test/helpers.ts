@@ -24,6 +24,7 @@ export interface AppFixtureOptions {
   readonly webBuild?: boolean;
   readonly ping?: () => Promise<void>;
   readonly logLevel?: LogLevel;
+  readonly prototype?: boolean;
 }
 
 export interface AppFixture {
@@ -57,6 +58,7 @@ export async function createAppFixture(options: AppFixtureOptions = {}): Promise
     databaseUrl: "pglite::memory:",
     webDir,
     logLevel: options.logLevel ?? "silent",
+    prototype: options.prototype ?? false,
   });
 
   const app = await buildApp({

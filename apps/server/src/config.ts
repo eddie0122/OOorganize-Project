@@ -21,6 +21,8 @@ export interface ServerConfig {
   readonly webDir: string;
   /** Logging level. */
   readonly logLevel: LogLevel;
+  /** Enables the unauthenticated prototype routes and `/collab` (OO_PROTOTYPE=1). */
+  readonly prototype: boolean;
 }
 
 /** The repository root, three levels up from this file (`apps/server/src` or `apps/server/dist`). */
@@ -33,6 +35,7 @@ const ENV_KEYS = [
   "DATABASE_URL",
   "OO_WEB_DIR",
   "OO_LOG_LEVEL",
+  "OO_PROTOTYPE",
 ] as const;
 
 /**
@@ -76,6 +79,7 @@ const envSchema = z.object({
   OO_LOG_LEVEL: z
     .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"])
     .default("info"),
+  OO_PROTOTYPE: z.enum(["0", "1"]).default("0"),
 });
 
 /**
@@ -100,5 +104,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     databaseUrl: values.DATABASE_URL ?? `pglite:${dataDir}/db`,
     webDir: resolve(values.OO_WEB_DIR),
     logLevel: values.OO_LOG_LEVEL,
+    prototype: values.OO_PROTOTYPE === "1",
   });
 }

@@ -2,7 +2,7 @@ import { CollaborationExtension, type CollaborationOptions } from "@blocknote/co
 import "@blocknote/mantine/style.css";
 import { BlockNoteView } from "@blocknote/mantine";
 import { useCreateBlockNote } from "@blocknote/react";
-import { DOCUMENT_FRAGMENT, editorSchema } from "@ooorganize/editor";
+import { DOCUMENT_FRAGMENT, type EditorBlock, editorSchema } from "@ooorganize/editor";
 import { useEffect, useState } from "react";
 import type * as Y from "yjs";
 import columnStyles from "./columns.module.css";
@@ -25,6 +25,24 @@ export interface PageEditorProps {
 
 function readTheme(): Theme {
   return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+}
+
+function findSingleColumnLists(blocks: EditorBlock[]): EditorBlock[] {
+  const found: EditorBlock[] = [];
+  const visit = (list: EditorBlock[]): void => {
+    for (const block of list) {
+      if (block.type === "columnList" && block.children.length === 1) {
+        found.push(block);
+      }
+      visit(block.children as EditorBlock[]);
+    }
+  };
+  visit(blocks);
+  return found;
+}
+
+function isColumnBlockType(type: string | undefined): boolean {
+  return type === "column" || type === "columnList";
 }
 
 /** The BlockNote editor bound to one Y.Doc, following the app theme live. */
@@ -55,6 +73,58 @@ export function PageEditor({ doc, provider }: PageEditorProps) {
     setTheme(readTheme());
     return () => observer.disconnect();
   }, []);
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let dissolving = false;
+    const unsubscribe = editor.onChange((current, context) => {
+      if (dissolving) {
+        return;
+      }
+      const changes = context.getChanges();
+      const touchesColumns = changes.some((change) => {
+        const previous =
+          change.type === "update" || change.type === "move" ? change.prevBlock : undefined;
+        const currentParent = change.type === "move" ? change.currentParent : undefined;
+        const prevParent = change.type === "move" ? change.prevParent : undefined;
+        return (
+          isColumnBlockType(change.block.type) ||
+          isColumnBlockType(previous?.type) ||
+          isColumnBlockType(currentParent?.type) ||
+          isColumnBlockType(prevParent?.type)
+        );
+      });
+      if (!touchesColumns) {
+        return;
+      }
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (dissolving) return;
+        const single = findSingleColumnLists(current.document as EditorBlock[])[0];
+        if (!single) return;
+        const remainingColumn = single.children[0];
+        if (!remainingColumn) return;
+        dissolving = true;
+        try {
+          current.replaceBlocks(
+            [single.id],
+            remainingColumn.children as Parameters<typeof current.replaceBlocks>[1],
+          );
+        } finally {
+          dissolving = false;
+        }
+      }, 0);
+    }, false);
+    return () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      unsubscribe();
+    };
+  }, [editor]);
 
   useEffect(() => {
     if (!(import.meta.env.DEV || import.meta.env.VITE_E2E === "1")) {

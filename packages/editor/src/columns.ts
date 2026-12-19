@@ -5,7 +5,7 @@ export const columnListConfig = {
   type: "columnList",
   content: "none",
   layoutOnly: true,
-  children: { allow: ["column"], min: 2 },
+  children: { allow: ["column"], min: 1 },
   propSchema: {},
 } as const satisfies BlockConfig;
 

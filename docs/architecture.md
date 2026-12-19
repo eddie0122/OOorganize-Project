@@ -20,13 +20,13 @@ OOorganize is a planned self-hosted workspace that will work like Notion: nested
 The workspace scaffold, `apps/web`, `apps/server`, `packages/core`, `packages/db` and `packages/editor` exist today. Every other folder is planned.
 
 ```
-apps/server          exists    today: config, health check, error format, serves the web app; planned: REST, realtime, jobs
-apps/web             exists    React app shell: routing, layout, theme, server status
+apps/server          exists    today: config, health check, error format, serves the web app, prototype live documents and routes; planned: production REST, realtime, jobs
+apps/web             exists    React app shell: routing, layout, theme, server status, prototype editor and live page
 apps/runner          planned   runs plugin Workers, isolated from the server
 apps/desktop         planned   Electron shell
 packages/core        exists    today: newId, parseId; planned: domain services and the single permission check
 packages/db          exists    Drizzle schema, migrations, Postgres and PGlite drivers
-packages/editor      exists    block schema shared by web and server; BlockNote defaults plus our own columns
+packages/editor      exists    block schema shared by web and server, Yjs block mutations, projection and id repair; BlockNote defaults plus our own columns
 packages/notion-api  planned   API types, validation, version adapters
 packages/markdown    planned   Notion-flavored Markdown conversion
 packages/formula     planned   formula parser and evaluator
@@ -35,7 +35,7 @@ packages/cli         planned   `oo` command
 
 ## Rules that are expensive to change later
 
-These rules describe the planned system. Beyond the workspace scaffold, `apps/web`, `apps/server`, `packages/core` (`newId`, `parseId`), `packages/db` and the prototype editor schema in `packages/editor`, none of it is built yet.
+These rules describe the planned system. Beyond the workspace scaffold, `apps/web`, `apps/server`, `packages/core` (`newId`, `parseId`), `packages/db` and the prototype editor and live-editing code in `packages/editor`, none of it is built yet. The prototype live routes and `/collab` have no accounts or permission checks and are enabled only when `OO_PROTOTYPE=1`.
 
 ### 1. The data model follows Notion's API objects
 
@@ -87,23 +87,23 @@ Workers run in a separate container with no database access, time and memory lim
 
 ## How an edit flows
 
-This describes the planned edit path; neither flow is built yet.
+Both paths are built for the prototype page editor. The production `can(user, action, resource)` check is still planned; the prototype routes and `/collab` are unauthenticated and enabled only when `OO_PROTOTYPE=1`.
 
 An edit typed in the browser:
 
 1. The editor applies the change to the page's Yjs document in the browser.
-2. Yjs sync (Hocuspocus) sends the update to the server, which checks `can(user, action, resource)` and applies it to the server-side Yjs document. Clients open on the page receive and render the update.
-3. The server updates the affected rows in `blocks` from the Yjs projection.
+2. Yjs sync (Hocuspocus) sends the update to the server over `/collab`, which checks `can(user, action, resource)` (planned; the prototype has no accounts) and applies it to the server-side Yjs document. Clients open on the page receive and render the update.
+3. The server saves the document state and updates only the changed rows in `blocks` from the Yjs projection, debounced at 1 s and at most 5 s. A failed save stays in memory for the next attempt.
 
 An edit made through the REST API:
 
 1. The client sends a request to a REST endpoint.
-2. The server checks `can(user, action, resource)`, validates the request and turns it into a Yjs update for the page's document.
+2. The server checks `can(user, action, resource)` (planned; the prototype has no accounts), validates the request and turns it into a Yjs update for the page's document.
 3. The server applies the update to the page's Yjs document and broadcasts it to open clients.
-4. The server waits for the projection to update the affected `blocks` rows.
-5. The server sends the API response only after the table is updated.
+4. The server waits for the projection save to update the affected `blocks` rows, serialized with debounced saves for the same page.
+5. The server sends the API response only after the document state and table are updated. A failed save returns 503 and leaves the change in memory for a later save.
 
-In both paths the Yjs document changes first and the `blocks` table second. Edits to page titles, properties and the page tree go to SQL under rule 3 instead.
+In both paths the Yjs document changes first and the `blocks` table second. Only `saveDocument` writes to `blocks`. Edits to page titles, properties and the page tree go to SQL under rule 3 instead.
 
 ## Conventions
 
@@ -120,7 +120,7 @@ The prototype editor at `/prototype/editor` uses BlockNote core 0.58 through `pa
 What works:
 
 - **Stable block ids:** BlockNote generates UUID v4 ids with lib0, including without HTTPS or `crypto.randomUUID`. Copy and paste gives the pasted block a new id and keeps the original id.
-- **Columns:** `columnList` (`layoutOnly`, `children: { allow: ["column"], min: 2 }`) and `column` (`layoutOnly`, `children: { allow: "blocks", exclude: ["columnList"] }`, `placeable: "namedOnly"`, numeric `widthRatio` prop) render side by side at desktop widths and stack below 768 px. The slash menu inserts two or three empty columns and puts the cursor in the first; from inside a column it inserts the new layout after the enclosing column list, and on an empty block with children it inserts after that block so no children are lost. Deleting a column's content and then the column dissolves the layout into normal blocks without losing the other column's text. Moving a block into a column with the side-menu drag handle works.
+- **Columns:** `columnList` (`layoutOnly`, `children: { allow: ["column"], min: 1 }` so a merged single-column row stays valid; `removeBlock` still dissolves a two-column layout when one column is removed) and `column` (`layoutOnly`, `children: { allow: "blocks", exclude: ["columnList"] }`, `placeable: "namedOnly"`, numeric `widthRatio` prop) render side by side at desktop widths and stack below 768 px. The slash menu inserts two or three empty columns and puts the cursor in the first; from inside a column it inserts the new layout after the enclosing column list, and on an empty block with children it inserts after that block so no children are lost. Deleting a column's content and then the column dissolves the layout into normal blocks without losing the other column's text. Moving a block into a column with the side-menu drag handle works.
 - **Toggles:** BlockNote's `toggleListItem` and toggleable `heading` work inside columns. Children collapse and expand, and three levels of nested toggles round-trip through Yjs.
 - **IME typing:** Korean, Japanese and Chinese composition works in paragraphs and inside columns without duplicated or lost characters, and Enter while composing does not split the block.
 - **Undo and redo:** Inserting columns is undoable and redoable through the Yjs undo extension.
@@ -128,6 +128,37 @@ What works:
 Workarounds and limits:
 
 - `withCollaboration` hard-codes an initial paragraph with the placeholder id `initialBlockId`. The prototype installs `CollaborationExtension` directly with the built-in history extension disabled so the first paragraph gets a normal UUID v4 id; this also keeps Yjs undo/redo.
-- Columns are a prototype layout, not a full column editor: there is no drag-to-create or drop-beside-another-block-to-create-columns, no column resizing, and no inserting or removing a column through the UI. A `columnList` with fewer than two columns dissolves.
+- Columns are a prototype layout, not a full column editor: there is no drag-to-create or drop-beside-another-block-to-create-columns, no column resizing, and no inserting or removing a column through the UI. A single-column `columnList` produced by merged edits stays valid; `removeBlock` dissolves a column list down to one column.
 - BlockNote 0.58's published type declarations are not compatible with `exactOptionalPropertyTypes`, so that flag is disabled in the three TypeScript configs that compile editor or BlockNote-consuming code (`packages/editor`, `apps/web` and the tests config); the base config keeps it on.
-- The prototype route is a local `Y.Doc` only; live editing, persistence, page loading and comments are not part of this task.
+- The `/prototype/editor` route remains a local `Y.Doc` for editor checks; live editing and persistence are on `/prototype/page/:pageId` (see "Live editing findings"). Comments are not built.
+
+## Live editing findings
+
+The prototype live page at `/prototype/page/:pageId` and the prototype REST routes prove rule 2 for page content: two editors and an HTTP write converge on one Yjs document, and the `blocks` table matches its projection.
+
+What was found and handled:
+
+- **Hocuspocus hides store errors:** when `onStoreDocument` throws, Hocuspocus logs, keeps the document in memory and resolves, so `DirectConnection.disconnect()` can succeed after a failed save. HTTP writes call our own save function before responding and return 503 when it fails; the change stays in memory and is retried.
+- **Reading a Y.Doc can write to it:** y-prosemirror's conversion (including BlockNote's `yDocToBlocks`) deletes elements that do not fit the schema and merges adjacent text nodes directly in the Y.Doc it reads. Projection and reads therefore convert a clone.
+- **Server writes keep Yjs identity:** `packages/editor` mutations build a ProseMirror document, validate it against the schema and apply it with `initProseMirrorDoc` and `updateYFragment` instead of clearing and rebuilding the fragment. Input ids are ignored and new ids are generated; a page always keeps at least one block.
+- **Block ids can collide:** two pages can receive the same id and concurrent moves can duplicate an id. Saving repairs missing, malformed, repeated and taken ids, and retries on a unique violation at most three times.
+- **Opening an editor early invents content:** a BlockNote editor on an empty fragment creates its own first paragraph. The live page mounts `PageEditor` only after the first `synced` event so two clients on a new page do not create two paragraphs.
+- **Plain-HTTP LAN addresses:** the live page and editor avoid `crypto.randomUUID`; UUIDs use `crypto.getRandomValues`, and WebSocket connections work over `ws:` on a non-localhost HTTP origin.
+- **Merged structure is repaired before reading:** concurrent inserts at the same position (two type changes, two "first child" additions, two column deletions) can leave a block container with several block contents, several child block groups, duplicate sibling blocks or empty column/group structures. y-prosemirror's reader deletes elements whose merged children do not fit its schema, so `repairStructure` runs before it reads: in the browser through `installMergeRepair`, on the server in `afterLoadDocument`, and on clones in `projectBlocks` and `editorBlocksFromDoc`. It keeps the first block content in document order and deletes the rest, moves later block groups' children (cloned) into the first and deletes the later group, deletes an equal duplicate sibling block with the same id (keeping the first; differing duplicates stay and `repairBlockIds` fixes them), deletes empty nested block groups, keeps single-column column lists valid (`min: 1`, while `removeBlock` still dissolves a two-column layout when one column is deleted), deletes empty column lists, and inserts an empty paragraph into an empty column or empty page. Repairing before y-prosemirror also means replicas that repair the same conflict converge on the same first survivor.
+- **Known limits: edits that can still be lost:** moving or merging content in Yjs means copy and delete, so an edit made at the same time inside the old copy disappears with it:
+  1. A block is moved, or nested with Tab, while someone else types in it or adds blocks inside it.
+  2. Someone deletes the only nested block of a parent (which deletes the nested list too) while someone else adds a block to that list.
+  3. Two people each add the first nested block to the same parent, and a third edits deeper inside one of them before the merge reaches them. The repair copies one of the two lists.
+  4. Text typed into a block while someone else changes its type, because the type change replaces the block's content element rather than updating it.
+
+  Each of these needs the edit to be made before the other person's change has arrived (a network delay, or time offline), and they remain an open design question for Phase 1; the user's later choice was to make server-side recovery of these lost edits the first Phase 1 task. The first three are pinned by the `known limits` tests in `packages/editor/test/mergeRepair.test.ts`: replicas converge, the document stays valid, and everything outside the affected place survives.
+- **Unsafe text never reaches SQL:** projection strings (`plainText` and deeply inside `props` and `content`, including keys) and blocks given to `insertBlocks`/`updateBlock` drop NUL and unpaired surrogates, which PostgreSQL text and JSONB cannot store. Failed saves log only the page id plus the innermost cause's message and code, never Drizzle's query parameters or page content.
+- **One document per page:** WebSocket document names must be the canonical lowercase dashed page id; uppercase and undashed spellings are refused, and the live page canonicalizes its URL parameter, so one page never opens as separate Y.Docs that overwrite each other.
+- **Saves are bounded, serialized and retried:** each page has one save lock shared by debounced saves, `mutate` and `read`; debouncing waits 1 s and saves at most after 5 s. A synchronous change counter prevents unchanged documents from being saved again while preserving changes made during a save. Failed background saves are logged with the page id and cause, then retried with growing delay; a successful save unloads a document with no connections. A rejected request keeps a pending save scheduled, and `mutate` disconnects its direct connection outside the page lock so an HTTP write cannot deadlock against a save. `created_at` is kept; `last_edited_at` changes only on edited rows and the page.
+
+Limits of the prototype:
+
+- The prototype routes and `/collab` have no accounts or permission checks, only run when `OO_PROTOTYPE=1`, and run as one server process with in-memory open documents.
+- WebSocket upgrades are accepted only on `/collab`, only when the `Origin` host matches `Host` (a missing `Origin` is allowed), with a 16 MiB message limit, and are refused with 503 while the server is closing.
+- Page content only: titles, properties, the page tree, history, comments and search are not part of this prototype.
+- Columns remain the prototype layout described in "Editor findings" above, not a full column editor.

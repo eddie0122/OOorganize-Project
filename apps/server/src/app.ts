@@ -6,6 +6,9 @@ import { newId } from "@ooorganize/core";
 import type { DatabaseHandle } from "@ooorganize/db";
 import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import type { ServerConfig } from "./config.js";
+import { attachCollab } from "./documents/collab.js";
+import { PageDocuments } from "./documents/PageDocuments.js";
+import { registerPrototypeRoutes } from "./documents/routes.js";
 import { errorBody, registerApiErrors, sendApiError } from "./errors.js";
 
 /** How long `GET /api/health` waits for a database ping before answering 503. */
@@ -77,6 +80,22 @@ export async function buildApp({
   });
 
   registerApiErrors(app);
+
+  const pageDocuments = new PageDocuments(database, {
+    warn: (obj, msg) => app.log.warn(obj, msg),
+  });
+  app.decorate("pageDocuments", pageDocuments);
+  const collab = config.prototype ? attachCollab(app, pageDocuments) : undefined;
+  if (config.prototype) {
+    registerPrototypeRoutes(app, pageDocuments);
+  }
+  app.addHook("preClose", async () => {
+    try {
+      await pageDocuments.close();
+    } finally {
+      await collab?.close();
+    }
+  });
 
   app.get("/api/health", async (_request, reply) => {
     reply.header("cache-control", "no-store");

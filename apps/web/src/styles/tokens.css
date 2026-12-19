@@ -14,6 +14,7 @@
   --color-text-muted: #64696f;
   --color-border: #e2e2de;
   --color-accent: #3e6b8c;
+  --color-danger: #b42318;
   --color-on-accent: #ffffff;
   --color-overlay-backdrop: rgba(24, 26, 29, 0.4);
   --shadow-overlay: 0 2px 12px rgba(24, 26, 29, 0.18);
@@ -56,6 +57,7 @@
   --color-text-muted: #969ca4;
   --color-border: #2c2f34;
   --color-accent: #85b0cd;
+  --color-danger: #f28b82;
   --color-on-accent: #14161a;
   --color-overlay-backdrop: rgba(0, 0, 0, 0.55);
   --shadow-overlay: 0 2px 12px rgba(0, 0, 0, 0.5);

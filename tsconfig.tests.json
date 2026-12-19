@@ -2,8 +2,13 @@
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "noEmit": true,
-    "customConditions": ["source"],
-    "exactOptionalPropertyTypes": false
+    "exactOptionalPropertyTypes": false,
+    "paths": {
+      "@ooorganize/core": ["./packages/core/src/index.ts"],
+      "@ooorganize/db": ["./packages/db/src/index.ts"],
+      "@ooorganize/editor": ["./packages/editor/src/index.ts"],
+      "@ooorganize/server": ["./apps/server/src/index.ts"]
+    }
   },
   "include": [
     "packages/*/test/**/*.ts",
