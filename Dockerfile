@@ -10,6 +10,7 @@ WORKDIR /src
 
 # Fetch dependencies first so they are cached while the sources change.
 COPY pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY patches ./patches
 RUN pnpm fetch
 
 COPY . .

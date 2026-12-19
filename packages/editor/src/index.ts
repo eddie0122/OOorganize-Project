@@ -18,6 +18,11 @@ export {
   type ProjectedBlockData,
   projectBlocks,
 } from "./project.js";
+export {
+  applyUpdateWithRecovery,
+  RECOVERY_ORIGIN,
+  type RecoveryResult,
+} from "./recoverEdits.js";
 export { sanitizeText, sanitizeValue } from "./sanitize.js";
 export { type EditorBlock, type EditorPartialBlock, editorSchema } from "./schema.js";
 export { blocksToYDoc, DOCUMENT_FRAGMENT, yDocToBlocks } from "./yjs.js";

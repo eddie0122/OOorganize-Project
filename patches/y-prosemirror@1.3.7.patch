@@ -1,0 +1,260 @@
+diff --git a/src/plugins/sync-plugin.js b/src/plugins/sync-plugin.js
+index dccfb76..30e8782 100644
+--- a/src/plugins/sync-plugin.js
++++ b/src/plugins/sync-plugin.js
+@@ -748,19 +748,9 @@ export const createNodeFromYElement = (
+         children.push(n)
+       }
+     } else {
+-      // If the next ytext exists and was created by us, move the content to the current ytext.
+-      // This is a fix for #160 -- duplication of characters when two Y.Text exist next to each
+-      // other.
+-      const nextytext = /** @type {Y.ContentType} */ (type._item.right?.content)?.type
+-      if (nextytext instanceof Y.Text && !nextytext._item.deleted && nextytext._item.id.client === nextytext.doc.clientID) {
+-        type.applyDelta([
+-          { retain: type.length },
+-          ...nextytext.toDelta()
+-        ])
+-        nextytext.doc.transact(tr => {
+-          nextytext._item.delete(tr)
+-        })
+-      }
++      // OOorganize patch: neighbouring Y.XmlTexts (two people started typing in the same empty
++      // place) are no longer joined here. Several clients did that at once and doubled the text.
++      // `updateTextRun` writes to them as if they were one text.
+       // now create the prosemirror text nodes
+       const ns = createTextNodesFromYText(
+         type,
+@@ -1129,6 +1119,203 @@ const marksToAttributes = (marks, meta) => {
+   return pattrs
+ }
+ 
++// ---- OOorganize patch: begin ----
++
++/** @param {any} p */
++const idOfNode = (p) => (!(p instanceof Array) && typeof p.attrs?.id === 'string') ? p.attrs.id : null
++
++/**
++ * Matches children by their block id. The original code compares children by position, so moving
++ * one block rewrote every block it passed with the id and text of its neighbour, and text typed
++ * there by somebody else ended up in the wrong block.
++ *
++ * Keeps the longest run of blocks that are still in the same order and copies only the others.
++ *
++ * @param {{transact: Function}} y
++ * @param {Y.XmlFragment} parent
++ * @param {Array<any>} yChildren
++ * @param {Array<any>} pChildren
++ * @param {number} offset index of the first of these children in the parent
++ * @param {BindingMetadata} meta
++ */
++const updateChildrenById = (y, parent, yChildren, pChildren, offset, meta) => {
++  /** @type {Map<string, number>} */
++  const positions = new Map()
++  pChildren.forEach((p, i) => {
++    const id = idOfNode(p)
++    if (id !== null && !positions.has(id)) positions.set(id, i)
++  })
++  const targets = yChildren.map((c) => {
++    const id = c instanceof Y.XmlElement ? c.getAttribute('id') : undefined
++    const at = typeof id === 'string' ? positions.get(id) : undefined
++    return at !== undefined && matchNodeName(c, pChildren[at]) ? at : -1
++  })
++  // longest increasing subsequence of the target positions
++  /** @type {Array<number>} */
++  const tails = []
++  const previous = targets.map(() => -1)
++  targets.forEach((target, i) => {
++    if (target < 0) return
++    let low = 0
++    let high = tails.length
++    while (low < high) {
++      const middle = (low + high) >> 1
++      if (targets[tails[middle]] < target) low = middle + 1
++      else high = middle
++    }
++    if (low > 0) previous[i] = tails[low - 1]
++    tails[low] = i
++  })
++  /** @type {Map<number, any>} */
++  const kept = new Map()
++  for (let i = tails.length > 0 ? tails[tails.length - 1] : -1; i >= 0; i = previous[i]) {
++    kept.set(targets[i], yChildren[i])
++  }
++  const keptTypes = new Set(kept.values())
++  for (let i = yChildren.length - 1; i >= 0; i--) {
++    if (!keptTypes.has(yChildren[i])) {
++      meta.mapping.delete(yChildren[i])
++      parent.delete(offset + i, 1)
++    }
++  }
++  pChildren.forEach((p, i) => {
++    const child = kept.get(i)
++    if (child === undefined) {
++      parent.insert(offset + i, [createTypeFromTextOrElementNode(p, meta)])
++    } else if (!mappedIdentity(meta.mapping.get(child), p)) {
++      updateYFragment(y, child, p, meta)
++    }
++  })
++}
++
++/** @param {Array<any>} yChildren */
++const hasTextRun = (yChildren) =>
++  yChildren.some((c, i) => i > 0 && c instanceof Y.XmlText && yChildren[i - 1] instanceof Y.XmlText)
++
++/**
++ * Like the loop in `updateYFragment`, for content in which two or more Y.XmlTexts stand side by
++ * side. ProseMirror has one text there, so the neighbours are handled as one.
++ *
++ * @param {{transact: Function}} y
++ * @param {Y.XmlFragment} parent
++ * @param {Array<any>} yChildren
++ * @param {Array<any>} pChildren
++ * @param {BindingMetadata} meta
++ */
++const updateChildrenWithTextRuns = (y, parent, yChildren, pChildren, meta) => {
++  /** @type {Array<any>} */
++  const groups = []
++  yChildren.forEach((c) => {
++    const last = groups[groups.length - 1]
++    if (!(c instanceof Y.XmlText)) groups.push(c)
++    else if (last instanceof Array) last.push(c)
++    else groups.push([c])
++  })
++  /** @param {any} group @param {any} p */
++  const isEqual = (group, p) => group instanceof Array
++    ? p instanceof Array && equalTextRun(group, p)
++    : mappedIdentity(meta.mapping.get(group), p) || equalYTypePNode(group, p)
++  const size = (/** @type {any} */ group) => group instanceof Array ? group.length : 1
++  let left = 0
++  let right = 0
++  const count = math.min(groups.length, pChildren.length)
++  while (left < count && isEqual(groups[left], pChildren[left])) left++
++  while (
++    left + right < count &&
++    isEqual(groups[groups.length - right - 1], pChildren[pChildren.length - right - 1])
++  ) right++
++  let at = groups.slice(0, left).reduce((sum, group) => sum + size(group), 0)
++  const middle = groups.slice(left, groups.length - right)
++  pChildren.slice(left, pChildren.length - right).forEach((p) => {
++    // Keep a text that only moved to another position among the children.
++    if (
++      middle.length > 0 && !(middle[0] instanceof Array) && p instanceof Array &&
++      middle[1] instanceof Array
++    ) {
++      meta.mapping.delete(middle[0])
++      parent.delete(at, 1)
++      middle.shift()
++    }
++    const group = middle[0]
++    if (group instanceof Array && p instanceof Array) {
++      updateTextRun(group, p, meta)
++      at += group.length
++      middle.shift()
++    } else if (group instanceof Y.XmlElement && matchNodeName(group, p)) {
++      updateYFragment(y, group, p, meta)
++      at += 1
++      middle.shift()
++    } else {
++      parent.insert(at, [createTypeFromTextOrElementNode(p, meta)])
++      at += 1
++    }
++  })
++  middle.forEach((group) => {
++    if (group instanceof Array && pChildren.length === 0) {
++      // Keep the texts themselves, see https://github.com/yjs/y-prosemirror/issues/108
++      group.forEach((text) => text.delete(0, text.length))
++      at += group.length
++      return
++    }
++    (group instanceof Array ? group : [group]).forEach((type) => meta.mapping.delete(type))
++    parent.delete(at, size(group))
++  })
++}
++
++/** @param {Array<Y.XmlText>} run @param {Array<any>} ptexts */
++const equalTextRun = (run, ptexts) => {
++  const joined = new Y.Doc().getText('')
++  joined.applyDelta(run.flatMap((text) => text.toDelta()))
++  return equalYTextPText(/** @type {any} */ (joined), ptexts)
++}
++
++/**
++ * Writes one ProseMirror text into several neighbouring Y.XmlTexts without joining them.
++ *
++ * @param {Array<Y.XmlText>} run
++ * @param {Array<any>} ptexts
++ * @param {BindingMetadata} meta
++ */
++const updateTextRun = (run, ptexts, meta) => {
++  const parts = run.map(ytextTrans)
++  run.forEach((text) => meta.mapping.delete(text))
++  const { insert, remove, index } = simpleDiff(
++    parts.map((part) => part.str).join(''),
++    ptexts.map((p) => p.text).join('')
++  )
++  let start = 0
++  let inserted = insert.length === 0
++  run.forEach((text, i) => {
++    const length = parts[i].str.length
++    const from = math.max(index - start, 0)
++    const to = math.min(index + remove - start, length)
++    if (to > from) text.delete(from, to - from)
++    if (!inserted && index <= start + length) {
++      text.insert(index - start, insert)
++      inserted = true
++    }
++    start += length
++  })
++  const pieces = ptexts.map((p) => ({
++    length: p.text.length,
++    marks: marksToAttributes(p.marks, meta)
++  }))
++  run.forEach((text, i) => {
++    const delta = []
++    let open = text.length
++    while (open > 0 && pieces.length > 0) {
++      const length = math.min(open, pieces[0].length)
++      delta.push({ retain: length, attributes: Object.assign({}, parts[i].nAttrs, pieces[0].marks) })
++      open -= length
++      pieces[0].length -= length
++      if (pieces[0].length === 0) pieces.shift()
++    }
++    text.applyDelta(delta)
++  })
++}
++
++// ---- OOorganize patch: end ----
++
+ /**
+  * Update a yDom node by syncing the current content of the prosemirror node.
+  *
+@@ -1174,6 +1361,10 @@ export const updateYFragment = (y, yDomFragment, pNode, meta) => {
+   const pChildren = normalizePNodeContent(pNode)
+   const pChildCnt = pChildren.length
+   const yChildren = yDomFragment.toArray()
++  if (hasTextRun(yChildren)) {
++    y.transact(() => updateChildrenWithTextRuns(y, yDomFragment, yChildren, pChildren, meta), ySyncPluginKey)
++    return
++  }
+   const yChildCnt = yChildren.length
+   const minCnt = math.min(pChildCnt, yChildCnt)
+   let left = 0
+@@ -1204,6 +1395,17 @@ export const updateYFragment = (y, yDomFragment, pNode, meta) => {
+       }
+     }
+   }
++  if (pChildren.slice(left, pChildCnt - right).some((p) => idOfNode(p) !== null)) {
++    y.transact(() => updateChildrenById(
++      y,
++      yDomFragment,
++      yChildren.slice(left, yChildCnt - right),
++      pChildren.slice(left, pChildCnt - right),
++      left,
++      meta
++    ), ySyncPluginKey)
++    return
++  }
+   y.transact(() => {
+     // try to compare and update
+     while (yChildCnt - left - right > 0 && pChildCnt - left - right > 0) {
