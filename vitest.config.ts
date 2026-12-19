@@ -1,13 +1,14 @@
+import { defaultClientConditions, defaultServerConditions } from "vite";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   resolve: {
-    conditions: ["source"],
+    conditions: ["source", ...defaultClientConditions],
   },
   environments: {
     ssr: {
       resolve: {
-        conditions: ["source"],
+        conditions: ["source", ...defaultServerConditions],
       },
     },
   },
