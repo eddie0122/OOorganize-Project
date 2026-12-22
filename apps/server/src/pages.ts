@@ -17,6 +17,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { requireAuth, sameOriginGuard } from "./auth.js";
 import { ApiError } from "./errors.js";
+import { MetadataBroadcaster } from "./events.js";
 
 const INVALID_REQUEST_BODY = "Invalid request body.";
 const PAGE_NOT_FOUND = "Page not found.";
@@ -143,7 +144,13 @@ function buildMoveTarget(data: MoveBody): MovePageTarget {
 }
 
 /** Registers the authenticated internal `/api/pages...` routes. */
-export function registerPageRoutes(app: FastifyInstance, database: Database): void {
+export function registerPageRoutes(
+  app: FastifyInstance,
+  database: Database,
+  broadcaster?: MetadataBroadcaster,
+): void {
+  const events = broadcaster ?? new MetadataBroadcaster();
+
   app.get("/api/pages/tree", async (request) => {
     const { actor } = requireAuth(request);
     const pages = await withPageErrors(() => getPageTree(database, actor));
@@ -161,6 +168,7 @@ export function registerPageRoutes(app: FastifyInstance, database: Database): vo
     const { actor } = requireAuth(request);
     const input = buildCreateInput(parseBody(createBodySchema, request.body));
     const page = await withPageErrors(() => createPage(database, actor, input));
+    events.publish(actor.workspaceId, { type: "page.created", page });
     reply.code(201);
     return { page };
   });
@@ -173,6 +181,7 @@ export function registerPageRoutes(app: FastifyInstance, database: Database): vo
       const { pageId } = request.params;
       const patch = buildUpdateInput(parseBody(updateBodySchema, request.body));
       const page = await withPageErrors(() => updatePage(database, actor, pageId, patch));
+      events.publish(actor.workspaceId, { type: "page.updated", page });
       return { page };
     },
   );
@@ -185,6 +194,7 @@ export function registerPageRoutes(app: FastifyInstance, database: Database): vo
       const { pageId } = request.params;
       const target = buildMoveTarget(parseBody(moveBodySchema, request.body));
       const page = await withPageErrors(() => movePage(database, actor, pageId, target));
+      events.publish(actor.workspaceId, { type: "page.moved", page });
       return { page };
     },
   );
