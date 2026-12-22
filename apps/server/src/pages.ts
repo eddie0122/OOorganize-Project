@@ -2,6 +2,7 @@ import {
   type CreatePageInput,
   createPage,
   deletePagePermanently,
+  duplicatePage,
   type FileStorage,
   getPageTree,
   listFavorites,
@@ -217,6 +218,19 @@ export function registerPageRoutes(
       const target = buildMoveTarget(parseBody(moveBodySchema, request.body));
       const page = await withPageErrors(() => movePage(database, actor, pageId, target));
       events.publish(actor.workspaceId, { type: "page.moved", page });
+      return { page };
+    },
+  );
+
+  app.post<{ Params: { pageId: string } }>(
+    "/api/pages/:pageId/duplicate",
+    { onRequest: sameOriginGuard },
+    async (request, reply) => {
+      const { actor } = requireAuth(request);
+      const { pageId } = request.params;
+      const page = await withPageErrors(() => duplicatePage(database, actor, pageId));
+      events.publish(actor.workspaceId, { type: "page.created", page });
+      reply.code(201);
       return { page };
     },
   );

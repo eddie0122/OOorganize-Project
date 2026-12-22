@@ -87,6 +87,7 @@ export type {
 export {
   createPage,
   deletePagePermanently,
+  duplicatePage,
   getPageTree,
   listFavorites,
   listTrash,

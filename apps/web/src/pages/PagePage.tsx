@@ -9,7 +9,9 @@ import { Link, useParams } from "react-router";
 import { FileApiError, fileUrl, uploadFileForPage } from "../api/files.js";
 import {
   deletePagePermanently,
+  fetchPageTree,
   getPage,
+  movePage,
   PageApiError,
   type PageEventType,
   type PageSummary,
@@ -22,6 +24,7 @@ import { useOptionalAuth } from "../auth/AuthProvider.js";
 import { editorUserFromAuth, ProductionEditor } from "../live/ProductionEditor.js";
 import { Breadcrumbs } from "./Breadcrumbs.js";
 import { FavoriteButton } from "./FavoriteButton.js";
+import { buildMoveDestinations, type MoveDestination } from "./moveTargets.js";
 import styles from "./PagePage.module.css";
 import {
   mergePageOptions,
@@ -50,6 +53,8 @@ const RESTORE_FALLBACK_MESSAGE = "Could not restore this page. Please try again.
 const DELETE_FALLBACK_MESSAGE = "Could not delete this page. Please try again.";
 const METADATA_FALLBACK_MESSAGE = "Could not update page options. Please try again.";
 const COVER_FALLBACK_MESSAGE = "Could not upload the cover. Please try again.";
+const MOVE_FALLBACK_MESSAGE = "Could not move this page. Please try again.";
+const MOVE_TREE_FALLBACK_MESSAGE = "Could not load pages. Please try again.";
 const ICON_INVALID_MESSAGE = "Enter a valid emoji of 1 to 32 characters.";
 const COVER_TYPE_MESSAGE = "Choose an image file for the cover.";
 
@@ -93,6 +98,13 @@ export function PagePage() {
   const [optionsPending, setOptionsPending] = useState(false);
   const [coverUploading, setCoverUploading] = useState(false);
   const [optionsError, setOptionsError] = useState<string | null>(null);
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [moveDestinations, setMoveDestinations] = useState<MoveDestination[]>([]);
+  const [moveTreeLoading, setMoveTreeLoading] = useState(false);
+  const [moveTreeError, setMoveTreeError] = useState<string | null>(null);
+  const [moveSelected, setMoveSelected] = useState<string | null>(null);
+  const [movePending, setMovePending] = useState(false);
+  const [moveError, setMoveError] = useState<string | null>(null);
 
   const draftRef = useRef("");
   const savedTitleRef = useRef("");
@@ -107,6 +119,9 @@ export function PagePage() {
   const optionsButtonRef = useRef<HTMLButtonElement | null>(null);
   const optionsPanelRef = useRef<HTMLDivElement | null>(null);
   const queuedSaveRef = useRef(false);
+  const moveTreeSequenceRef = useRef(0);
+  const moveTreeControllerRef = useRef<AbortController | null>(null);
+  const moveRequestControllerRef = useRef<AbortController | null>(null);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: attempt is a retry trigger
   useEffect(() => {
@@ -122,6 +137,11 @@ export function PagePage() {
     actionControllerRef.current = null;
     metaControllerRef.current?.abort();
     metaControllerRef.current = null;
+    moveTreeControllerRef.current?.abort();
+    moveTreeControllerRef.current = null;
+    moveRequestControllerRef.current?.abort();
+    moveRequestControllerRef.current = null;
+    moveTreeSequenceRef.current += 1;
     savingRef.current = false;
     queuedSaveRef.current = false;
     savedTitleRef.current = "";
@@ -140,6 +160,13 @@ export function PagePage() {
     setOptionsPending(false);
     setCoverUploading(false);
     setOptionsError(null);
+    setMoveOpen(false);
+    setMoveDestinations([]);
+    setMoveTreeLoading(false);
+    setMoveTreeError(null);
+    setMoveSelected(null);
+    setMovePending(false);
+    setMoveError(null);
 
     getPage(pageId, controller.signal)
       .then((page) => {
@@ -180,6 +207,10 @@ export function PagePage() {
       actionControllerRef.current = null;
       metaControllerRef.current?.abort();
       metaControllerRef.current = null;
+      moveTreeControllerRef.current?.abort();
+      moveTreeControllerRef.current = null;
+      moveRequestControllerRef.current?.abort();
+      moveRequestControllerRef.current = null;
       savingRef.current = false;
       queuedSaveRef.current = false;
     };
@@ -287,6 +318,59 @@ export function PagePage() {
       document.removeEventListener("mousedown", handleDocumentMouseDown);
     };
   }, [menuOpen]);
+
+  // The Move dialog loads the active tree when opened and aborts on close/unmount.
+  useEffect(() => {
+    if (!moveOpen) return;
+    const controller = new AbortController();
+    const sequence = ++moveTreeSequenceRef.current;
+    moveTreeControllerRef.current = controller;
+    setMoveTreeLoading(true);
+    setMoveTreeError(null);
+    setMoveDestinations([]);
+    fetchPageTree(controller.signal)
+      .then((tree) => {
+        if (controller.signal.aborted || moveTreeSequenceRef.current !== sequence) return;
+        setMoveDestinations(buildMoveDestinations(tree, pageIdRef.current));
+        setMoveTreeLoading(false);
+      })
+      .catch((caught: unknown) => {
+        if (controller.signal.aborted || moveTreeSequenceRef.current !== sequence) return;
+        setMoveTreeError(
+          caught instanceof PageApiError ? caught.message : MOVE_TREE_FALLBACK_MESSAGE,
+        );
+        setMoveTreeLoading(false);
+      });
+    return () => {
+      controller.abort();
+      if (moveTreeControllerRef.current === controller) moveTreeControllerRef.current = null;
+      if (moveTreeSequenceRef.current === sequence) moveTreeSequenceRef.current += 1;
+    };
+  }, [moveOpen]);
+
+  // The Move dialog closes on Escape unless a move request is pending.
+  useEffect(() => {
+    if (!moveOpen) return;
+    function handleDocumentKeyDown(event: KeyboardEvent): void {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      if (movePending) return;
+      moveTreeControllerRef.current?.abort();
+      moveTreeControllerRef.current = null;
+      moveRequestControllerRef.current?.abort();
+      moveRequestControllerRef.current = null;
+      moveTreeSequenceRef.current += 1;
+      setMoveOpen(false);
+      setMoveDestinations([]);
+      setMoveSelected(null);
+      setMoveTreeLoading(false);
+      setMoveTreeError(null);
+      setMoveError(null);
+      setMovePending(false);
+    }
+    document.addEventListener("keydown", handleDocumentKeyDown);
+    return () => document.removeEventListener("keydown", handleDocumentKeyDown);
+  }, [moveOpen, movePending]);
 
   function startSave(value: string): void {
     const epoch = epochRef.current;
@@ -492,6 +576,80 @@ export function PagePage() {
     );
   }
 
+  function openMoveDialog(): void {
+    if (pageRef.current === null || pageRef.current.inTrash) return;
+    setMenuOpen(false);
+    setMoveOpen(true);
+    setMoveDestinations([]);
+    setMoveSelected(null);
+    setMoveTreeLoading(true);
+    setMoveTreeError(null);
+    setMoveError(null);
+    setMovePending(false);
+  }
+
+  function closeMoveDialog(): void {
+    moveTreeControllerRef.current?.abort();
+    moveTreeControllerRef.current = null;
+    moveRequestControllerRef.current?.abort();
+    moveRequestControllerRef.current = null;
+    moveTreeSequenceRef.current += 1;
+    setMoveOpen(false);
+    setMoveDestinations([]);
+    setMoveSelected(null);
+    setMoveTreeLoading(false);
+    setMoveTreeError(null);
+    setMoveError(null);
+    setMovePending(false);
+  }
+
+  function adoptMovedPage(moved: PageSummary, targetPageId: string): void {
+    if (pageRef.current !== null && pageRef.current.id === targetPageId) {
+      pageRef.current = moved;
+    }
+    setLoadState((current): LoadState => {
+      if (current.status !== "ready" || current.pageId !== targetPageId) return current;
+      return { status: "ready", pageId: targetPageId, page: moved };
+    });
+  }
+
+  async function handleMoveConfirm(): Promise<void> {
+    if (movePending || moveSelected === null) return;
+    if (moveRequestControllerRef.current !== null) return;
+    const destination = moveDestinations.find((candidate) => candidate.key === moveSelected);
+    if (destination === undefined) return;
+    const targetPageId = pageIdRef.current;
+    const epoch = epochRef.current;
+    const controller = new AbortController();
+    moveRequestControllerRef.current = controller;
+    setMovePending(true);
+    setMoveError(null);
+    try {
+      const target =
+        destination.parentType === "workspace"
+          ? { parentType: "workspace" as const }
+          : { parentType: "page" as const, parentId: destination.parentId };
+      const moved = await movePage(targetPageId, target, controller.signal);
+      if (controller.signal.aborted || epochRef.current !== epoch) return;
+      adoptMovedPage(moved, targetPageId);
+      setMoveOpen(false);
+      setMoveDestinations([]);
+      setMoveSelected(null);
+      setMoveTreeLoading(false);
+      setMoveTreeError(null);
+      setMoveError(null);
+      setMovePending(false);
+    } catch (caught: unknown) {
+      if (controller.signal.aborted || epochRef.current !== epoch) return;
+      setMoveError(caught instanceof PageApiError ? caught.message : MOVE_FALLBACK_MESSAGE);
+    } finally {
+      if (moveRequestControllerRef.current === controller) {
+        moveRequestControllerRef.current = null;
+        if (epochRef.current === epoch) setMovePending(false);
+      }
+    }
+  }
+
   async function handleRestore(): Promise<void> {
     if (actionControllerRef.current !== null) return;
     const targetPageId = pageId;
@@ -625,6 +783,7 @@ export function PagePage() {
   const cover = pageCoverUrl(page.cover);
   const options = readPageOptions(page.properties);
   const isTrashed = page.inTrash;
+  const moveDialogError = moveError ?? moveTreeError;
   const pageClasses = [styles.page];
   const contentClasses = [styles.content];
   if (options.fullWidth) {
@@ -857,6 +1016,81 @@ export function PagePage() {
                   <option value="serif">Serif</option>
                   <option value="mono">Mono</option>
                 </select>
+              </div>
+            </div>
+            <div className={styles.optionSection}>
+              <button
+                type="button"
+                className={styles.optionButton}
+                aria-haspopup="dialog"
+                disabled={isTrashed}
+                onClick={openMoveDialog}
+              >
+                Move to…
+              </button>
+            </div>
+          </div>
+        )}
+        {moveOpen && (
+          <div className={styles.moveBackdrop}>
+            <div
+              className={styles.moveDialog}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Move page"
+            >
+              <h2 className={styles.moveHeading}>Move page</h2>
+              {moveDialogError !== null && (
+                <p className={styles.alert} role="alert">
+                  {moveDialogError}
+                </p>
+              )}
+              {moveTreeLoading ? (
+                <p className={styles.status} role="status">
+                  Loading pages…
+                </p>
+              ) : (
+                <fieldset className={styles.moveDestinations} disabled={movePending}>
+                  <legend className={styles.optionLabel}>Destination</legend>
+                  {moveDestinations.map((destination) => (
+                    <label
+                      key={destination.key}
+                      className={styles.moveOption}
+                      data-depth={destination.depth}
+                      style={{ paddingLeft: `${destination.depth * 16}px` }}
+                    >
+                      <input
+                        type="radio"
+                        name="move-destination"
+                        value={destination.key}
+                        checked={moveSelected === destination.key}
+                        disabled={movePending}
+                        onChange={() => setMoveSelected(destination.key)}
+                      />
+                      <span>{destination.title}</span>
+                    </label>
+                  ))}
+                </fieldset>
+              )}
+              <div className={styles.moveActions}>
+                <button
+                  type="button"
+                  className={styles.optionButton}
+                  disabled={movePending || moveSelected === null || moveTreeLoading}
+                  onClick={() => {
+                    void handleMoveConfirm();
+                  }}
+                >
+                  Move
+                </button>
+                <button
+                  type="button"
+                  className={styles.optionButton}
+                  disabled={movePending}
+                  onClick={closeMoveDialog}
+                >
+                  Cancel
+                </button>
               </div>
             </div>
           </div>

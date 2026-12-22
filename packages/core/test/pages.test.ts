@@ -5,6 +5,7 @@ import {
   createMemberAccount,
   createPage,
   deletePagePermanently,
+  duplicatePage,
   type FileStorage,
   fractionalIndexBetween,
   getPageTree,
@@ -30,8 +31,17 @@ import {
 } from "@ooorganize/core";
 import type { Database } from "@ooorganize/db";
 import { blocks, documents, files, pageFavorites, pages, workspaces } from "@ooorganize/db/schema";
+import {
+  blocksToYDoc,
+  type EditorBlock,
+  type EditorPartialBlock,
+  type ProjectedBlock,
+  projectBlocks,
+  yDocToBlocks,
+} from "@ooorganize/editor";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import * as Y from "yjs";
 import { createTestDatabase, type TestDatabase } from "../../db/test/helpers.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -231,6 +241,79 @@ describe("page services", () => {
     };
   }
 
+  async function seedSourceDocument(
+    pageId: string,
+    sourceBlocks: EditorPartialBlock[],
+  ): Promise<ProjectedBlock[]> {
+    const doc = blocksToYDoc(sourceBlocks);
+    try {
+      const state = Y.encodeStateAsUpdate(doc);
+      const projected = projectBlocks(doc);
+      const now = new Date();
+      await db.update(documents).set({ state, updatedAt: now }).where(eq(documents.pageId, pageId));
+      await db.delete(blocks).where(eq(blocks.pageId, pageId));
+      if (projected.length > 0) {
+        await db.insert(blocks).values(
+          projected.map((block) => ({
+            id: block.id,
+            pageId,
+            parentBlockId: block.parentBlockId,
+            position: block.position,
+            type: block.type,
+            data: block.data,
+            plainText: block.plainText,
+            hasChildren: block.hasChildren,
+            createdBy: ownerUser.id,
+            lastEditedBy: ownerUser.id,
+            createdAt: now,
+            lastEditedAt: now,
+          })),
+        );
+      }
+      return projected;
+    } finally {
+      doc.destroy();
+    }
+  }
+
+  function decodeDocumentState(state: Uint8Array): EditorBlock[] {
+    const doc = new Y.Doc();
+    try {
+      Y.applyUpdate(doc, state);
+      return yDocToBlocks(doc);
+    } finally {
+      doc.destroy();
+    }
+  }
+
+  function projectDocumentState(state: Uint8Array): ProjectedBlock[] {
+    const doc = new Y.Doc();
+    try {
+      Y.applyUpdate(doc, state);
+      return projectBlocks(doc);
+    } finally {
+      doc.destroy();
+    }
+  }
+
+  function withoutBlockIds(blocks: readonly EditorBlock[]): unknown[] {
+    return blocks.map((block) => ({
+      type: block.type,
+      props: block.props,
+      content: block.content,
+      children: withoutBlockIds((block.children ?? []) as EditorBlock[]),
+    }));
+  }
+
+  function collectBlockIds(blocks: readonly EditorBlock[]): string[] {
+    const ids: string[] = [];
+    for (const block of blocks) {
+      ids.push(block.id);
+      ids.push(...collectBlockIds((block.children ?? []) as EditorBlock[]));
+    }
+    return ids;
+  }
+
   describe("createPage", () => {
     it("creates a root page, initial document state and paragraph projection", async () => {
       const page = await createPage(db, owner);
@@ -404,6 +487,345 @@ describe("page services", () => {
       await expectValidation(() => createPage(db, owner, { afterId: otherChild.id }));
       await expectValidation(() => createPage(db, owner, { afterId: trashed.id }));
       await expectValidation(() => createPage(db, owner, { beforeId: otherWorkspace.id }));
+    });
+  });
+
+  describe("duplicatePage", () => {
+    const blockId = (value: number): string =>
+      `00000000-0000-4000-8000-${String(value).padStart(12, "0")}`;
+    const sourceBlocks: EditorPartialBlock[] = [
+      {
+        id: blockId(1),
+        type: "callout",
+        props: { icon: "⚠️" },
+        content: "Remember this",
+        children: [
+          { id: blockId(2), type: "paragraph", props: {}, content: "child text", children: [] },
+        ],
+      },
+      { id: blockId(3), type: "paragraph", props: {}, content: "after", children: [] },
+    ];
+
+    it("copies validated metadata and fresh-id nested content without touching the source", async () => {
+      const source = await createPage(db, owner, { title: "Original" });
+      await updatePage(db, owner, source.id, {
+        title: "Source title",
+        icon: { type: "emoji", emoji: "📄", nested: { deep: [1, "x"] } },
+        cover: { type: "file", fileId: "file-1", url: "/api/files/file-1" },
+        properties: { custom: "keep", nested: { list: [1, null, "x"] } },
+      });
+      const sourceSummary = await readPage(db, owner, source.id);
+      const seededBlocks = await seedSourceDocument(source.id, sourceBlocks);
+      expect(seededBlocks.map((block) => block.id)).toEqual([blockId(1), blockId(2), blockId(3)]);
+      const sourceRowBefore = await pageRow(source.id);
+      const sourceDocsBefore = await db
+        .select()
+        .from(documents)
+        .where(eq(documents.pageId, source.id));
+      const sourceBlocksBefore = await db.select().from(blocks).where(eq(blocks.pageId, source.id));
+
+      await delay();
+      const duplicated = await duplicatePage(db, member, source.id);
+
+      expect(duplicated.id).toMatch(UUID_V4_PATTERN);
+      expect(duplicated.id).not.toBe(source.id);
+      expect(duplicated.workspaceId).toBe(workspaceId);
+      expect(duplicated.parentType).toBe("workspace");
+      expect(duplicated.parentId).toBeNull();
+      expect(duplicated.position > sourceSummary.position).toBe(true);
+      expect(duplicated.title).toEqual(sourceSummary.title);
+      expect(duplicated.icon).toEqual(sourceSummary.icon);
+      expect(duplicated.cover).toEqual(sourceSummary.cover);
+      expect(duplicated.properties).toEqual(sourceSummary.properties);
+      expect(duplicated.inTrash).toBe(false);
+      expect(duplicated.trashedAt).toBeNull();
+      expect(duplicated.createdBy).toBe(memberUser.id);
+      expect(duplicated.lastEditedBy).toBe(memberUser.id);
+      expect(duplicated.createdAt.getTime()).toBe(duplicated.lastEditedAt.getTime());
+      expect(duplicated.lastEditedAt.getTime()).toBeGreaterThan(
+        sourceSummary.lastEditedAt.getTime(),
+      );
+
+      const mutableProperties = duplicated.properties as {
+        nested?: { list?: unknown[] };
+      };
+      mutableProperties.nested?.list?.push("mutated");
+      duplicated.icon = { mutated: true };
+      expect(await readPage(db, owner, source.id)).toEqual(sourceSummary);
+
+      expect(await pageRow(source.id)).toEqual(sourceRowBefore);
+      expect(await db.select().from(documents).where(eq(documents.pageId, source.id))).toEqual(
+        sourceDocsBefore,
+      );
+      expect(await db.select().from(blocks).where(eq(blocks.pageId, source.id))).toEqual(
+        sourceBlocksBefore,
+      );
+
+      const newDocs = await db.select().from(documents).where(eq(documents.pageId, duplicated.id));
+      expect(newDocs).toHaveLength(1);
+      const newDocRow = newDocs[0]!;
+      const sourceState = sourceDocsBefore[0]!.state;
+      expect(Buffer.from(newDocRow.state).equals(Buffer.from(sourceState))).toBe(false);
+      const sourceDecoded = decodeDocumentState(sourceState);
+      const copiedDecoded = decodeDocumentState(newDocRow.state);
+      expect(withoutBlockIds(copiedDecoded)).toEqual(withoutBlockIds(sourceDecoded));
+
+      const sourceIds = collectBlockIds(sourceDecoded);
+      expect(sourceIds).toEqual([blockId(1), blockId(2), blockId(3)]);
+      const copiedIds = collectBlockIds(copiedDecoded);
+      expect(copiedIds).toHaveLength(sourceIds.length);
+      expect(new Set(copiedIds).size).toBe(copiedIds.length);
+      for (const block of copiedIds) {
+        expect(block).toMatch(UUID_V4_PATTERN);
+        expect(sourceIds).not.toContain(block);
+      }
+
+      const newBlockRows = await db.select().from(blocks).where(eq(blocks.pageId, duplicated.id));
+      expect(newBlockRows).toHaveLength(3);
+      const storedProjection = newBlockRows
+        .map((row) => ({
+          id: row.id,
+          parentBlockId: row.parentBlockId,
+          position: row.position,
+          type: row.type,
+          data: row.data,
+          plainText: row.plainText,
+          hasChildren: row.hasChildren,
+        }))
+        .sort((left, right) => left.id.localeCompare(right.id));
+      const projectedDocument = projectDocumentState(newDocRow.state)
+        .map((row) => ({
+          id: row.id,
+          parentBlockId: row.parentBlockId,
+          position: row.position,
+          type: row.type,
+          data: row.data,
+          plainText: row.plainText,
+          hasChildren: row.hasChildren,
+        }))
+        .sort((left, right) => left.id.localeCompare(right.id));
+      expect(storedProjection).toEqual(projectedDocument);
+      expect(newBlockRows.map((row) => row.id).sort()).toEqual([...copiedIds].sort());
+      for (const row of newBlockRows) {
+        expect(row.createdBy).toBe(memberUser.id);
+        expect(row.lastEditedBy).toBe(memberUser.id);
+        expect(row.createdAt.getTime()).toBe(duplicated.createdAt.getTime());
+        expect(row.lastEditedAt.getTime()).toBe(duplicated.createdAt.getTime());
+      }
+    });
+
+    it("keeps nested parents and inserts copies immediately after the source", async () => {
+      const root = await createPage(db, owner, { title: "Root" });
+      const first = await createPage(db, owner, { parentId: root.id, title: "First" });
+      const second = await createPage(db, owner, { parentId: root.id, title: "Second" });
+
+      const firstCopy = await duplicatePage(db, owner, first.id);
+      expect(firstCopy.parentType).toBe("page");
+      expect(firstCopy.parentId).toBe(root.id);
+      expect(first.position < firstCopy.position).toBe(true);
+      expect(firstCopy.position < second.position).toBe(true);
+
+      let tree = await getPageTree(db, owner);
+      let rootNode = tree.find((node) => node.id === root.id)!;
+      expect(rootNode.children.map((node) => node.id)).toEqual([first.id, firstCopy.id, second.id]);
+
+      const secondCopy = await duplicatePage(db, owner, second.id);
+      expect(secondCopy.parentType).toBe("page");
+      expect(secondCopy.parentId).toBe(root.id);
+      expect(second.position < secondCopy.position).toBe(true);
+
+      tree = await getPageTree(db, owner);
+      rootNode = tree.find((node) => node.id === root.id)!;
+      expect(rootNode.children.map((node) => node.id)).toEqual([
+        first.id,
+        firstCopy.id,
+        second.id,
+        secondCopy.id,
+      ]);
+    });
+
+    it("orders duplicated root pages immediately after the source", async () => {
+      const first = await createPage(db, owner, { title: "Root first" });
+      const second = await createPage(db, owner, { title: "Root second" });
+
+      const firstCopy = await duplicatePage(db, owner, first.id);
+      expect(firstCopy.parentType).toBe("workspace");
+      expect(firstCopy.parentId).toBeNull();
+      expect(first.position < firstCopy.position).toBe(true);
+      expect(firstCopy.position < second.position).toBe(true);
+
+      const secondCopy = await duplicatePage(db, owner, second.id);
+      expect(secondCopy.parentType).toBe("workspace");
+      expect(secondCopy.parentId).toBeNull();
+      expect(second.position < secondCopy.position).toBe(true);
+
+      const tree = await getPageTree(db, owner);
+      expect(tree.map((node) => node.id)).toEqual([
+        first.id,
+        firstCopy.id,
+        second.id,
+        secondCopy.id,
+      ]);
+    });
+
+    it("falls back to the workspace root when the nested parent is unavailable", async () => {
+      const rootA = await createPage(db, owner, { title: "Root A" });
+      const rootB = await createPage(db, owner, { title: "Root B" });
+      const trashedParent = await createPage(db, owner, { title: "Trashed parent" });
+      const underTrashed = await createPage(db, owner, {
+        parentId: trashedParent.id,
+        title: "Under trashed",
+      });
+      await trashPage(trashedParent.id);
+
+      const missingParentSource = await insertRawPage({
+        parentType: "page",
+        parentId: newId(),
+        title: titleFromPlainText("Missing parent"),
+        position: "a5",
+      });
+      const blockParent = await insertRawPage({
+        parentType: "block",
+        parentId: newId(),
+        title: titleFromPlainText("Block parent"),
+      });
+      const underBlock = await insertRawPage({
+        parentType: "page",
+        parentId: blockParent.id,
+        title: titleFromPlainText("Under block"),
+        position: "a6",
+      });
+      const otherParent = await insertRawPage({
+        workspaceId: otherWorkspaceId,
+        parentType: "workspace",
+        title: titleFromPlainText("Other parent"),
+      });
+      const underOther = await insertRawPage({
+        parentType: "page",
+        parentId: otherParent.id,
+        title: titleFromPlainText("Under other"),
+        position: "a7",
+      });
+
+      const copyIds: string[] = [];
+      let lastRootPosition = rootB.position;
+      for (const sourcePage of [underTrashed, missingParentSource, underBlock, underOther]) {
+        const copy = await duplicatePage(db, owner, sourcePage.id);
+        expect(copy.parentType).toBe("workspace");
+        expect(copy.parentId).toBeNull();
+        expect(copy.position > lastRootPosition).toBe(true);
+        lastRootPosition = copy.position;
+        copyIds.push(copy.id);
+      }
+
+      const tree = await getPageTree(db, owner);
+      expect(tree.map((node) => node.id)).toEqual([rootA.id, rootB.id, ...copyIds]);
+      expect(tree.find((node) => node.id === rootA.id)!.children).toEqual([]);
+    });
+
+    it("falls back to initial content when the source document is missing, empty or corrupt", async () => {
+      const kinds = ["missing", "empty", "corrupt"] as const;
+      for (const kind of kinds) {
+        const source = await createPage(db, owner, { title: `Fallback ${kind}` });
+        const sourceBlockIds = (
+          await db.select().from(blocks).where(eq(blocks.pageId, source.id))
+        ).map((row) => row.id);
+        expect(sourceBlockIds).toHaveLength(1);
+        if (kind === "missing") {
+          await db.delete(documents).where(eq(documents.pageId, source.id));
+          await db.delete(blocks).where(eq(blocks.pageId, source.id));
+        } else if (kind === "empty") {
+          await db
+            .update(documents)
+            .set({ state: new Uint8Array(), updatedAt: new Date() })
+            .where(eq(documents.pageId, source.id));
+        } else {
+          await db
+            .update(documents)
+            .set({
+              state: new Uint8Array([255, 255, 255, 255, 255, 255, 255, 255, 255, 255]),
+              updatedAt: new Date(),
+            })
+            .where(eq(documents.pageId, source.id));
+        }
+
+        const copy = await duplicatePage(db, owner, source.id);
+        const [copyDoc] = await db.select().from(documents).where(eq(documents.pageId, copy.id));
+        expect(copyDoc).toBeDefined();
+        expect(copyDoc!.state.byteLength).toBeGreaterThan(0);
+        const decoded = decodeDocumentState(copyDoc!.state);
+        expect(decoded).toHaveLength(1);
+        const projected = projectDocumentState(copyDoc!.state);
+        expect(projected).toHaveLength(1);
+        expect(projected[0]!.type).toBe("paragraph");
+        expect(projected[0]!.plainText).toBe("");
+        expect(projected[0]!.hasChildren).toBe(false);
+        expect(projected[0]!.id).toMatch(UUID_V4_PATTERN);
+        expect(sourceBlockIds).not.toContain(projected[0]!.id);
+        const rows = await db.select().from(blocks).where(eq(blocks.pageId, copy.id));
+        expect(rows).toHaveLength(1);
+        expect(rows[0]!.id).toBe(projected[0]!.id);
+        expect(rows[0]!.type).toBe("paragraph");
+      }
+    });
+
+    it("normalizes legacy metadata and rejects invalid stored metadata without inserting", async () => {
+      const legacy = await insertRawPage({
+        title: [
+          { type: "text", text: { content: "Legacy" } },
+          { type: "other", text: { content: "ignored" } },
+          null,
+        ] as unknown as (typeof pages.$inferSelect)["title"],
+        icon: ["icon", 1, { ok: true }],
+        properties: { legacy: true },
+      });
+      const copy = await duplicatePage(db, owner, legacy.id);
+      expect(copy.title).toEqual(titleFromPlainText("Legacy"));
+      expect(copy.icon).toEqual(["icon", 1, { ok: true }]);
+      expect(copy.properties).toEqual({ legacy: true });
+
+      const beforeCount = (await pageRows()).length;
+      const oversized = await insertRawPage({ icon: "x".repeat(65 * 1024) });
+      expect((await pageRows()).length).toBe(beforeCount + 1);
+      await expectValidation(() => duplicatePage(db, owner, oversized.id));
+      expect((await pageRows()).length).toBe(beforeCount + 1);
+    });
+
+    it("rejects trashed and non-Phase-1 source pages without inserting", async () => {
+      const trashed = await createPage(db, owner, { title: "Trashed source" });
+      await trashPage(trashed.id);
+      const beforeCount = (await pageRows()).length;
+      await expectValidation(() => duplicatePage(db, owner, trashed.id));
+      expect((await pageRows()).length).toBe(beforeCount);
+
+      for (const parentType of ["block", "data_source"] as const) {
+        const unsupported = await insertRawPage({ parentType, parentId: newId() });
+        const countBefore = (await pageRows()).length;
+        await expectValidation(() => duplicatePage(db, owner, unsupported.id));
+        expect((await pageRows()).length).toBe(countBefore);
+      }
+    });
+
+    it("allows owners and members and denies anonymous and inaccessible pages", async () => {
+      const page = await createPage(db, owner, { title: "Shared" });
+      const ownerCopy = await duplicatePage(db, owner, page.id);
+      expect(ownerCopy.createdBy).toBe(ownerUser.id);
+      expect(ownerCopy.lastEditedBy).toBe(ownerUser.id);
+      const memberCopy = await duplicatePage(db, member, page.id);
+      expect(memberCopy.createdBy).toBe(memberUser.id);
+      expect(memberCopy.lastEditedBy).toBe(memberUser.id);
+      expect(memberCopy.id).not.toBe(ownerCopy.id);
+
+      await expectForbidden(() => duplicatePage(db, null, page.id));
+      const otherPage = await insertRawPage({
+        workspaceId: otherWorkspaceId,
+        parentType: "workspace",
+        title: titleFromPlainText("Other workspace page"),
+      });
+      await expectNotFound(() => duplicatePage(db, owner, otherPage.id));
+      await expectNotFound(() => duplicatePage(db, otherOwner, page.id));
+      await expectNotFound(() => duplicatePage(db, owner, newId()));
+      await expectNotFound(() => duplicatePage(db, owner, "not-a-uuid"));
     });
   });
 

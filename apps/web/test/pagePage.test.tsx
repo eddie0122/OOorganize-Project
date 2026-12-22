@@ -4,7 +4,7 @@ import { Link, MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App.js";
 import type { FileSummary } from "../src/api/files.js";
-import type { PageSummary } from "../src/api/pages.js";
+import type { PageSummary, PageTreeNode } from "../src/api/pages.js";
 import { AuthProvider } from "../src/auth/AuthProvider.js";
 import { PagePage } from "../src/pages/PagePage.js";
 import {
@@ -82,6 +82,27 @@ function getCalls(stub: StubAppFetch, pageId = "abc-123") {
 
 function pageResponse(overrides: Partial<PageSummary> = {}): Response {
   return stubJsonResponse({ page: makePageSummary({ id: "abc-123", ...overrides }) });
+}
+
+function treeNode(
+  overrides: Partial<PageSummary> = {},
+  children: PageTreeNode[] = [],
+): PageTreeNode {
+  return { ...makePageSummary({ id: "node-id", ...overrides }), children };
+}
+
+function treeResponse(pages: PageTreeNode[]): Response {
+  return stubJsonResponse({ pages });
+}
+
+function treeCalls(stub: StubAppFetch) {
+  return stub.calls.filter((call) => call.method === "GET" && call.path === "/api/pages/tree");
+}
+
+function moveCalls(stub: StubAppFetch, pageId = "abc-123") {
+  return stub.calls.filter(
+    (call) => call.method === "POST" && call.path === `/api/pages/${pageId}/move`,
+  );
 }
 
 const TEST_ISO = "2026-12-23T00:00:00.000Z";
@@ -1357,6 +1378,491 @@ describe("page options menu", () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+});
+
+describe("Move to dialog", () => {
+  function moveTree(): PageTreeNode[] {
+    return [
+      treeNode({ id: "root-1", title: rich("Root one") }, [
+        treeNode(
+          { id: "abc-123", parentType: "page", parentId: "root-1", title: rich("Current") },
+          [
+            treeNode({
+              id: "grandchild",
+              parentType: "page",
+              parentId: "abc-123",
+              title: rich("Grandchild"),
+            }),
+          ],
+        ),
+        treeNode(
+          { id: "sibling", parentType: "page", parentId: "root-1", title: rich("Sibling") },
+          [
+            treeNode({
+              id: "nephew",
+              parentType: "page",
+              parentId: "sibling",
+              title: rich("Nephew"),
+            }),
+          ],
+        ),
+      ]),
+      treeNode({ id: "root-2", title: rich("Root two") }),
+    ];
+  }
+
+  async function openMoveDialog(): Promise<HTMLElement> {
+    fireEvent.click(await screen.findByRole("button", { name: "Page options" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Move to/ }));
+    return screen.getByRole("dialog", { name: "Move page" });
+  }
+
+  it("opens from page options, loads the tree and lists allowed destinations with nesting", async () => {
+    let fetched = 0;
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/tree": () => {
+          fetched += 1;
+          return treeResponse(moveTree());
+        },
+      },
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    await waitFor(() => expect(fetched).toBeGreaterThanOrEqual(1));
+    const treeCallsBefore = treeCalls(stub).length;
+
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    const moveButton = screen.getByRole("button", { name: /^Move to/ });
+    expect(moveButton.getAttribute("aria-haspopup")).toBe("dialog");
+    fireEvent.click(moveButton);
+
+    const dialog = screen.getByRole("dialog", { name: "Move page" });
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect(screen.queryByRole("dialog", { name: "Page options" })).toBeNull();
+    await waitFor(() => expect(treeCalls(stub).length).toBe(treeCallsBefore + 1));
+
+    const radios = await screen.findAllByRole("radio");
+    const names = radios.map((radio) => radio.closest("label")?.textContent?.trim());
+    expect(names).toEqual(["Workspace root", "Root one", "Sibling", "Nephew", "Root two"]);
+    expect(screen.queryByRole("radio", { name: "Current" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Grandchild" })).toBeNull();
+
+    const labels = radios.map((radio) => radio.closest("label"));
+    expect(labels[0]?.getAttribute("data-depth")).toBe("0");
+    expect(labels[0]?.style.paddingLeft).toBe("0px");
+    expect(labels[1]?.getAttribute("data-depth")).toBe("0");
+    expect(labels[2]?.getAttribute("data-depth")).toBe("1");
+    expect(labels[2]?.style.paddingLeft).toBe("16px");
+    expect(labels[3]?.getAttribute("data-depth")).toBe("2");
+    expect(labels[3]?.style.paddingLeft).toBe("32px");
+    expect(labels[4]?.getAttribute("data-depth")).toBe("0");
+
+    const moveAction = screen.getByRole("button", { name: "Move" }) as HTMLButtonElement;
+    expect(moveAction.disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect((radios[0] as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(radios[2] as HTMLElement);
+    expect((radios[2] as HTMLInputElement).checked).toBe(true);
+    expect(moveAction.disabled).toBe(false);
+    expect(treeCalls(stub).at(-1)?.signal?.aborted).toBe(false);
+  });
+
+  it("sends a workspace-root move, adopts the response and preserves the title draft", async () => {
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/tree": () => treeResponse(moveTree()),
+        "GET /api/pages/abc-123": () => pageResponse({ title: rich("Original") }),
+        "POST /api/pages/abc-123/move": () =>
+          pageResponse({
+            title: rich("Original"),
+            parentType: "workspace",
+            parentId: null,
+            icon: { type: "emoji", emoji: "🚀" },
+          }),
+      },
+    });
+    renderPage();
+    const input = (await screen.findByRole("textbox", {
+      name: "Page title",
+    })) as HTMLInputElement;
+    await waitFor(() => expect(treeCalls(stub).length).toBeGreaterThanOrEqual(1));
+    fireEvent.change(input, { target: { value: "Draft title" } });
+    expect(input.value).toBe("Draft title");
+
+    const dialog = await openMoveDialog();
+    fireEvent.click(await screen.findByRole("radio", { name: "Workspace root" }));
+    fireEvent.click(screen.getByRole("button", { name: "Move" }));
+
+    await waitFor(() => expect(moveCalls(stub)).toHaveLength(1));
+    const call = moveCalls(stub)[0];
+    expect(call?.body).toEqual({ parentType: "workspace" });
+    expect(call?.headers["content-type"]).toBe("application/json");
+    expect(call?.credentials).toBe("same-origin");
+    expect(call?.headers.authorization).toBeUndefined();
+    expect(call?.signal?.aborted).toBe(false);
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Move page" })).toBeNull());
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(input.value).toBe("Draft title");
+    expect(screen.getByText("🚀")).toBeDefined();
+    expect(patchCalls(stub)).toHaveLength(0);
+    expect(dialog.isConnected).toBe(false);
+  });
+
+  it("sends a nested page move with the selected parent id", async () => {
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/tree": () => treeResponse(moveTree()),
+        "POST /api/pages/abc-123/move": () =>
+          pageResponse({ parentType: "page", parentId: "sibling" }),
+      },
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    await waitFor(() => expect(treeCalls(stub).length).toBeGreaterThanOrEqual(1));
+
+    await openMoveDialog();
+    fireEvent.click(await screen.findByRole("radio", { name: "Sibling" }));
+    fireEvent.click(screen.getByRole("button", { name: "Move" }));
+
+    await waitFor(() => expect(moveCalls(stub)).toHaveLength(1));
+    expect(moveCalls(stub)[0]?.body).toEqual({ parentType: "page", parentId: "sibling" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Move page" })).toBeNull());
+  });
+
+  it("disables Move and Cancel while a move is pending and ignores repeat actions", async () => {
+    const pending = deferred<Response>();
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/tree": () => treeResponse(moveTree()),
+        "POST /api/pages/abc-123/move": () => pending.promise,
+      },
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    await waitFor(() => expect(treeCalls(stub).length).toBeGreaterThanOrEqual(1));
+
+    await openMoveDialog();
+    const rootRadio = (await screen.findByRole("radio", {
+      name: "Workspace root",
+    })) as HTMLInputElement;
+    const moveButton = screen.getByRole("button", { name: "Move" }) as HTMLButtonElement;
+    const cancelButton = screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement;
+    expect(moveButton.disabled).toBe(true);
+    expect(cancelButton.disabled).toBe(false);
+    fireEvent.click(rootRadio);
+    expect(moveButton.disabled).toBe(false);
+
+    fireEvent.click(moveButton);
+    await waitFor(() => expect(moveCalls(stub)).toHaveLength(1));
+    expect(moveButton.disabled).toBe(true);
+    expect(cancelButton.disabled).toBe(true);
+    expect(rootRadio.closest("fieldset")?.hasAttribute("disabled")).toBe(true);
+    expect(rootRadio.disabled).toBe(true);
+
+    fireEvent.click(moveButton);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: "Move page" })).toBeDefined();
+    expect(moveCalls(stub)).toHaveLength(1);
+
+    await act(async () => {
+      pending.resolve(pageResponse({ parentType: "workspace" }));
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Move page" })).toBeNull());
+    expect(moveCalls(stub)).toHaveLength(1);
+  });
+
+  it("disables Move to for trashed pages without fetching destinations", async () => {
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () =>
+          pageResponse({
+            title: rich("In trash"),
+            inTrash: true,
+            trashedAt: "2026-12-22T12:00:00.000Z",
+          }),
+        "GET /api/pages/tree": () => treeResponse(moveTree()),
+      },
+    });
+    renderPage();
+    expect(await screen.findByText("This page is in Trash")).toBeDefined();
+    await screen.findByRole("textbox", { name: "Page title" });
+    expect(treeCalls(stub)).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    const moveButton = screen.getByRole("button", { name: /^Move to/ }) as HTMLButtonElement;
+    expect(moveButton.disabled).toBe(true);
+    fireEvent.click(moveButton);
+    expect(screen.queryByRole("dialog", { name: "Move page" })).toBeNull();
+    expect(treeCalls(stub)).toHaveLength(0);
+  });
+
+  it("shows a safe alert when the move tree fails to load", async () => {
+    let calls = 0;
+    stubAppFetch({
+      overrides: {
+        "GET /api/pages/tree": () => {
+          calls += 1;
+          if (calls === 1) return treeResponse(moveTree());
+          throw new TypeError("raw tree secret");
+        },
+      },
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    await waitFor(() => expect(calls).toBeGreaterThanOrEqual(1));
+
+    await openMoveDialog();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(
+      "Could not reach the server. Check your connection and try again.",
+    );
+    expect(alert.textContent).not.toContain("raw tree secret");
+    expect(document.body.textContent).not.toContain("raw tree secret");
+    expect(screen.getByRole("dialog", { name: "Move page" })).toBeDefined();
+    expect((screen.getByRole("button", { name: "Move" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Move page" })).toBeNull();
+  });
+
+  it("shows safe move failure alerts and keeps the dialog open for retry", async () => {
+    let mode: "network" | "http" = "network";
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/tree": () => treeResponse(moveTree()),
+        "GET /api/pages/abc-123": () => pageResponse({ title: rich("Original") }),
+        "POST /api/pages/abc-123/move": () => {
+          if (mode === "network") throw new TypeError("raw move secret");
+          return standardError(400, "validation_error", "Target parent page is not available.");
+        },
+      },
+    });
+    renderPage();
+    const input = (await screen.findByRole("textbox", {
+      name: "Page title",
+    })) as HTMLInputElement;
+    await waitFor(() => expect(treeCalls(stub).length).toBeGreaterThanOrEqual(1));
+
+    await openMoveDialog();
+    fireEvent.click(await screen.findByRole("radio", { name: "Workspace root" }));
+    const moveButton = screen.getByRole("button", { name: "Move" }) as HTMLButtonElement;
+    fireEvent.click(moveButton);
+
+    let alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(
+      "Could not reach the server. Check your connection and try again.",
+    );
+    expect(alert.textContent).not.toContain("raw move secret");
+    expect(input.value).toBe("Original");
+    expect(screen.getByRole("dialog", { name: "Move page" })).toBeDefined();
+    await waitFor(() => expect(moveButton.disabled).toBe(false));
+    expect((screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+
+    mode = "http";
+    fireEvent.click(moveButton);
+    await waitFor(() => expect(moveCalls(stub)).toHaveLength(2));
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toBe("Target parent page is not available."),
+    );
+    alert = screen.getByRole("alert");
+    expect(alert.textContent).not.toContain("raw move secret");
+    expect(screen.getByRole("dialog", { name: "Move page" })).toBeDefined();
+    expect(input.value).toBe("Original");
+  });
+
+  it("closes with Escape and Cancel and aborts pending tree loads", async () => {
+    const pendingTrees: Array<{
+      resolve: (response: Response) => void;
+      signal?: AbortSignal | null;
+    }> = [];
+    let callCount = 0;
+    stubAppFetch({
+      overrides: {
+        "GET /api/pages/tree": (call) => {
+          callCount += 1;
+          if (callCount === 1) return treeResponse(moveTree());
+          let resolve!: (response: Response) => void;
+          const promise = new Promise<Response>((res) => {
+            resolve = res;
+          });
+          pendingTrees.push({ resolve, signal: call.signal });
+          return promise;
+        },
+      },
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    await waitFor(() => expect(callCount).toBe(1));
+
+    await openMoveDialog();
+    await waitFor(() => expect(pendingTrees).toHaveLength(1));
+    expect(screen.getByText("Loading pages…")).toBeDefined();
+    expect(pendingTrees[0]?.signal?.aborted).toBe(false);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Move page" })).toBeNull();
+    expect(pendingTrees[0]?.signal?.aborted).toBe(true);
+    await act(async () => {
+      pendingTrees[0]?.resolve(treeResponse(moveTree()));
+    });
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryByRole("dialog", { name: "Move page" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Workspace root" })).toBeNull();
+
+    await openMoveDialog();
+    await waitFor(() => expect(pendingTrees).toHaveLength(2));
+    expect(pendingTrees[1]?.signal?.aborted).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Move page" })).toBeNull();
+    expect(pendingTrees[1]?.signal?.aborted).toBe(true);
+    await act(async () => {
+      pendingTrees[1]?.resolve(treeResponse(moveTree()));
+    });
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryByRole("dialog", { name: "Move page" })).toBeNull();
+  });
+
+  it("aborts a pending tree load on unmount without late state updates", async () => {
+    const pendingTree = deferred<Response>();
+    let treeCallCount = 0;
+    let treeSignal: AbortSignal | null | undefined;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      stubAppFetch({
+        overrides: {
+          "GET /api/pages/tree": (call) => {
+            treeCallCount += 1;
+            if (treeCallCount === 1) return treeResponse(moveTree());
+            treeSignal = call.signal;
+            return pendingTree.promise;
+          },
+        },
+      });
+      const view = renderPage();
+      await screen.findByRole("textbox", { name: "Page title" });
+      await waitFor(() => expect(treeCallCount).toBe(1));
+      await openMoveDialog();
+      await waitFor(() => expect(treeSignal).toBeDefined());
+      expect(treeSignal?.aborted).toBe(false);
+
+      view.unmount();
+      expect(treeSignal?.aborted).toBe(true);
+      await act(async () => {
+        pendingTree.resolve(treeResponse(moveTree()));
+      });
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("aborts a pending move request on unmount without late state updates", async () => {
+    const pendingMove = deferred<Response>();
+    let moveSignal: AbortSignal | null | undefined;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const stub = stubAppFetch({
+        overrides: {
+          "GET /api/pages/tree": () => treeResponse(moveTree()),
+          "POST /api/pages/abc-123/move": (call) => {
+            moveSignal = call.signal;
+            return pendingMove.promise;
+          },
+        },
+      });
+      const view = renderPage();
+      await screen.findByRole("textbox", { name: "Page title" });
+      await waitFor(() => expect(treeCalls(stub).length).toBeGreaterThanOrEqual(1));
+      await openMoveDialog();
+      fireEvent.click(await screen.findByRole("radio", { name: "Workspace root" }));
+      fireEvent.click(screen.getByRole("button", { name: "Move" }));
+      await waitFor(() => expect(moveSignal).toBeDefined());
+      expect(moveSignal?.aborted).toBe(false);
+
+      view.unmount();
+      expect(moveSignal?.aborted).toBe(true);
+      await act(async () => {
+        pendingMove.resolve(pageResponse({}));
+      });
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("ignores a stale tree response after closing and reopening the dialog", async () => {
+    const deferredTrees: Array<ReturnType<typeof deferred<Response>>> = [];
+    let calls = 0;
+    stubAppFetch({
+      overrides: {
+        "GET /api/pages/tree": () => {
+          calls += 1;
+          if (calls === 1) return treeResponse(moveTree());
+          const next = deferred<Response>();
+          deferredTrees.push(next);
+          return next.promise;
+        },
+      },
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    await waitFor(() => expect(calls).toBe(1));
+
+    await openMoveDialog();
+    await waitFor(() => expect(deferredTrees).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Move page" })).toBeNull();
+
+    await openMoveDialog();
+    await waitFor(() => expect(deferredTrees).toHaveLength(2));
+    expect(screen.getByText("Loading pages…")).toBeDefined();
+    await act(async () => {
+      deferredTrees[0]?.resolve(
+        treeResponse([treeNode({ id: "stale", title: rich("Stale destination") })]),
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryByRole("radio", { name: "Stale destination" })).toBeNull();
+    expect(screen.getByText("Loading pages…")).toBeDefined();
+
+    await act(async () => {
+      deferredTrees[1]?.resolve(treeResponse(moveTree()));
+    });
+    const radios = await screen.findAllByRole("radio");
+    expect(radios.map((radio) => radio.closest("label")?.textContent?.trim())).toEqual([
+      "Workspace root",
+      "Root one",
+      "Sibling",
+      "Nephew",
+      "Root two",
+    ]);
   });
 });
 

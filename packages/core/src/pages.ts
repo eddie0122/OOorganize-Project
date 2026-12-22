@@ -1,7 +1,17 @@
 import type { Database } from "@ooorganize/db";
 import { blocks, documents, files, pageFavorites, pages } from "@ooorganize/db/schema";
-import { createInitialPageContent, sanitizeText } from "@ooorganize/editor";
+import {
+  blocksToYDoc,
+  createInitialPageContent,
+  type EditorBlock,
+  type EditorPartialBlock,
+  type InitialPageContent,
+  projectBlocks,
+  sanitizeText,
+  yDocToBlocks,
+} from "@ooorganize/editor";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import * as Y from "yjs";
 import type { FileStorage } from "./files.js";
 import { fractionalIndexBetween } from "./fractionalIndex.js";
 import { newId, parseId } from "./ids.js";
@@ -527,6 +537,56 @@ async function selectActiveSiblings(
 }
 
 /**
+ * Recursively strips every block id (including nested `children`) so a copied
+ * document gets fresh generated ids from `blocksToYDoc`.
+ */
+function stripBlockIds(sourceBlocks: readonly EditorBlock[]): EditorPartialBlock[] {
+  return sourceBlocks.map((block) => {
+    const partial: EditorPartialBlock = { ...block };
+    delete partial.id;
+    const children = block.children as readonly EditorBlock[] | undefined;
+    if (Array.isArray(children)) {
+      partial.children = stripBlockIds(children);
+    }
+    return partial;
+  });
+}
+
+/**
+ * Copies a page's Yjs document with fresh block ids, or falls back to fresh
+ * initial content when the document row is missing, empty or corrupt. Only
+ * document decode/convert errors trigger the fallback; DB errors propagate.
+ */
+async function copyPageDocument(
+  tx: Transaction,
+  sourcePageId: string,
+): Promise<InitialPageContent> {
+  const [sourceDocument] = await tx
+    .select()
+    .from(documents)
+    .where(eq(documents.pageId, sourcePageId));
+  if (sourceDocument === undefined || sourceDocument.state.byteLength === 0) {
+    return createInitialPageContent();
+  }
+  let sourceDoc: Y.Doc | null = null;
+  let copiedDoc: Y.Doc | null = null;
+  try {
+    sourceDoc = new Y.Doc();
+    Y.applyUpdate(sourceDoc, sourceDocument.state);
+    const stripped = stripBlockIds(yDocToBlocks(sourceDoc));
+    copiedDoc = blocksToYDoc(stripped);
+    const state = Y.encodeStateAsUpdate(copiedDoc);
+    const projected = projectBlocks(copiedDoc);
+    return { state, blocks: projected };
+  } catch {
+    return createInitialPageContent();
+  } finally {
+    copiedDoc?.destroy();
+    sourceDoc?.destroy();
+  }
+}
+
+/**
  * Creates a page with fractional ordering, an initial Yjs document state and
  * the matching initial `blocks` projection in one transaction.
  */
@@ -641,6 +701,150 @@ export async function createPage(
         content.blocks.map((block) => ({
           id: block.id,
           pageId,
+          parentBlockId: block.parentBlockId,
+          position: block.position,
+          type: block.type,
+          data: block.data,
+          plainText: block.plainText,
+          hasChildren: block.hasChildren,
+          createdBy: user.userId,
+          lastEditedBy: user.userId,
+          createdAt: now,
+          lastEditedAt: now,
+        })),
+      );
+    }
+
+    return toPageSummary(inserted);
+  });
+}
+
+/**
+ * Duplicates an active same-workspace page with copied validated metadata and
+ * fresh-id content; the source page, document and block rows stay untouched.
+ *
+ * Destination: a nested source keeps its parent only when that parent still
+ * exists, is active, is in the same workspace and is a Phase-1 page; otherwise
+ * (and for workspace-root sources) the copy goes to the workspace root. The
+ * copy is placed immediately after the source when the source is among the
+ * destination siblings; a workspace-root fallback appends after the last root
+ * sibling instead of reusing the source's old-parent position.
+ *
+ * Content: the source Yjs state is decoded, every block id (including nested
+ * children) is stripped and a new document is built so all copied block ids are
+ * fresh and unique. A missing, empty or corrupt source document falls back to
+ * `createInitialPageContent()`.
+ */
+export async function duplicatePage(
+  db: Database,
+  actor: AuthUser | null,
+  pageIdInput: string,
+): Promise<PageSummary> {
+  const user = authorize(actor, "page.create", {
+    type: "page",
+    workspaceId: actor?.workspaceId ?? "",
+    inTrash: false,
+  });
+  const pageId = typeof pageIdInput === "string" ? parseId(pageIdInput) : null;
+  if (pageId === null) {
+    throw new PageNotFoundError();
+  }
+
+  return db.transaction(async (tx) => {
+    const [source] = await tx.select().from(pages).where(eq(pages.id, pageId));
+    if (source === undefined || source.workspaceId !== user.workspaceId) {
+      throw new PageNotFoundError();
+    }
+    if (
+      !can(user, "page.read", {
+        type: "page",
+        workspaceId: source.workspaceId,
+        inTrash: source.inTrash,
+      }) ||
+      !can(user, "page.create", {
+        type: "page",
+        workspaceId: source.workspaceId,
+        inTrash: source.inTrash,
+      })
+    ) {
+      throw new PageForbiddenError();
+    }
+    if (source.inTrash) {
+      throw new PageValidationError("Trashed pages cannot be duplicated.");
+    }
+    if (source.parentType !== "workspace" && source.parentType !== "page") {
+      throw new PageValidationError("Page type is not supported.");
+    }
+
+    let destParentType: PhaseOneParentType = "workspace";
+    let destParentId: string | null = null;
+    if (source.parentType === "page" && source.parentId !== null) {
+      const [parent] = await tx.select().from(pages).where(eq(pages.id, source.parentId));
+      if (
+        parent !== undefined &&
+        parent.workspaceId === user.workspaceId &&
+        !parent.inTrash &&
+        (parent.parentType === "workspace" || parent.parentType === "page")
+      ) {
+        destParentType = "page";
+        destParentId = parent.id;
+      }
+    }
+
+    const siblings = await selectActiveSiblings(tx, user.workspaceId, destParentType, destParentId);
+    const sourceIndex = siblings.findIndex((sibling) => sibling.id === source.id);
+    let position: string;
+    if (sourceIndex !== -1) {
+      const sourceSibling = siblings[sourceIndex] as PositionedSibling;
+      const nextSibling = siblings[sourceIndex + 1];
+      position = fractionalIndexBetween(sourceSibling.position, nextSibling?.position ?? null);
+    } else {
+      const lastSibling = siblings[siblings.length - 1];
+      position = fractionalIndexBetween(lastSibling?.position ?? null, null);
+    }
+
+    const title = toPageTitle(source.title);
+    const icon = toPageJsonValue(source.icon);
+    validateJsonField(icon, "Icon");
+    const cover = toPageJsonValue(source.cover);
+    validateJsonField(cover, "Cover");
+    const properties = toPageProperties(source.properties);
+    validateJsonField(properties, "Properties");
+
+    const content = await copyPageDocument(tx, source.id);
+    const now = new Date();
+    const newPageId = newId();
+
+    const [inserted] = await tx
+      .insert(pages)
+      .values({
+        id: newPageId,
+        workspaceId: source.workspaceId,
+        parentType: destParentType,
+        parentId: destParentId,
+        position,
+        title,
+        icon,
+        cover,
+        properties,
+        inTrash: false,
+        trashedAt: null,
+        createdBy: user.userId,
+        lastEditedBy: user.userId,
+        createdAt: now,
+        lastEditedAt: now,
+      })
+      .returning();
+    if (inserted === undefined) {
+      throw new PageValidationError("Page could not be created.");
+    }
+
+    await tx.insert(documents).values({ pageId: newPageId, state: content.state, updatedAt: now });
+    if (content.blocks.length > 0) {
+      await tx.insert(blocks).values(
+        content.blocks.map((block) => ({
+          id: block.id,
+          pageId: newPageId,
           parentBlockId: block.parentBlockId,
           position: block.position,
           type: block.type,
