@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { fetchHealth, type HealthResult } from "../api/health.js";
+import { OwnerAccountSection } from "../auth/OwnerAccountSection.js";
 import styles from "./HomePage.module.css";
 
 type HealthState = HealthResult | "checking";
@@ -46,6 +47,7 @@ export function HomePage() {
           Retry
         </button>
       )}
+      <OwnerAccountSection />
     </div>
   );
 }

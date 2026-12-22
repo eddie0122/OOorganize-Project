@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { App } from "../src/App.js";
-import { DARK_QUERY, MOBILE_QUERY, stubMatchMedia } from "./support.js";
+import { DARK_QUERY, MOBILE_QUERY, stubAppFetch, stubMatchMedia } from "./support.js";
 
 function renderApp(initialEntries: string[] = ["/"]) {
   return render(
@@ -11,6 +11,13 @@ function renderApp(initialEntries: string[] = ["/"]) {
       <App />
     </MemoryRouter>,
   );
+}
+
+/** Renders the app and waits until the auth-guarded shell has resolved. */
+async function renderShell(initialEntries: string[] = ["/"]) {
+  const view = renderApp(initialEntries);
+  await screen.findByRole("button", { name: /Open sidebar|Close sidebar/ });
+  return view;
 }
 
 function desktop(): void {
@@ -22,17 +29,8 @@ function mobile(): void {
 }
 
 beforeEach(() => {
-  // The home page probes /api/health; keep the answer deterministic.
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(
-      async () =>
-        new Response(JSON.stringify({ status: "ok", database: "ok", version: "0.0.0" }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
-    ),
-  );
+  // Deterministic server: healthy `/api/health` and a signed-in owner session.
+  stubAppFetch();
 });
 
 function sidebarVisible(): boolean {
@@ -49,9 +47,9 @@ function backdrop(container: HTMLElement): HTMLElement | null {
 }
 
 describe("desktop sidebar", () => {
-  it("starts open with the remembered-default state", () => {
+  it("starts open with the remembered-default state", async () => {
     desktop();
-    renderApp();
+    await renderShell();
     expect(sidebarVisible()).toBe(true);
     expect(toggleButton().getAttribute("aria-expanded")).toBe("true");
     expect(toggleButton().getAttribute("aria-label")).toBe("Close sidebar");
@@ -62,9 +60,9 @@ describe("desktop sidebar", () => {
     expect(screen.getByText("No pages yet")).toBeDefined();
   });
 
-  it("the toggle button collapses and re-expands, and remembers the state", () => {
+  it("the toggle button collapses and re-expands, and remembers the state", async () => {
     desktop();
-    renderApp();
+    await renderShell();
     fireEvent.click(toggleButton());
     expect(sidebarVisible()).toBe(false);
     expect(toggleButton().getAttribute("aria-expanded")).toBe("false");
@@ -75,18 +73,18 @@ describe("desktop sidebar", () => {
     expect(localStorage.getItem("oo.sidebar")).toBe("expanded");
   });
 
-  it("the Ctrl+Backslash shortcut toggles the sidebar", () => {
+  it("the Ctrl+Backslash shortcut toggles the sidebar", async () => {
     desktop();
-    renderApp();
+    await renderShell();
     fireEvent.keyDown(window, { code: "Backslash", key: "\\", ctrlKey: true });
     expect(sidebarVisible()).toBe(false);
     fireEvent.keyDown(window, { code: "Backslash", key: "\\", metaKey: true });
     expect(sidebarVisible()).toBe(true);
   });
 
-  it("the shortcut works through event.key when event.code differs", () => {
+  it("the shortcut works through event.key when event.code differs", async () => {
     desktop();
-    renderApp();
+    await renderShell();
     // A layout where the key types something else: only event.key is set.
     fireEvent.keyDown(window, { key: "\\", ctrlKey: true });
     expect(sidebarVisible()).toBe(false);
@@ -94,9 +92,9 @@ describe("desktop sidebar", () => {
     expect(sidebarVisible()).toBe(true);
   });
 
-  it("the shortcut ignores plain presses, AltGr, key repeat and IME composition", () => {
+  it("the shortcut ignores plain presses, AltGr, key repeat and IME composition", async () => {
     desktop();
-    renderApp();
+    await renderShell();
     fireEvent.keyDown(window, { code: "Backslash", key: "\\" });
     expect(sidebarVisible()).toBe(true);
     fireEvent.keyDown(window, { code: "Backslash", key: "\\", ctrlKey: true, altKey: true });
@@ -107,43 +105,45 @@ describe("desktop sidebar", () => {
     expect(sidebarVisible()).toBe(true);
   });
 
-  it("the state survives a remount", () => {
+  it("the state survives a remount", async () => {
     desktop();
-    const first = renderApp();
+    const first = await renderShell();
     fireEvent.click(toggleButton());
     expect(localStorage.getItem("oo.sidebar")).toBe("collapsed");
     first.unmount();
-    renderApp();
+    const second = renderApp();
+    await screen.findByRole("button", { name: /Open sidebar|Close sidebar/ });
     expect(sidebarVisible()).toBe(false);
     expect(toggleButton().getAttribute("aria-expanded")).toBe("false");
+    second.unmount();
   });
 
-  it("a remembered collapsed state applies on mount", () => {
+  it("a remembered collapsed state applies on mount", async () => {
     desktop();
     localStorage.setItem("oo.sidebar", "collapsed");
-    renderApp();
+    await renderShell();
     expect(sidebarVisible()).toBe(false);
   });
 
-  it("garbage storage falls back to the expanded default", () => {
+  it("garbage storage falls back to the expanded default", async () => {
     desktop();
     localStorage.setItem("oo.sidebar", "banana");
-    renderApp();
+    await renderShell();
     expect(sidebarVisible()).toBe(true);
   });
 });
 
 describe("mobile sidebar", () => {
-  it("starts closed below 768 px", () => {
+  it("starts closed below 768 px", async () => {
     mobile();
-    renderApp();
+    await renderShell();
     expect(sidebarVisible()).toBe(false);
     expect(toggleButton().getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("the toggle button opens an overlay with a backdrop", () => {
+  it("the toggle button opens an overlay with a backdrop", async () => {
     mobile();
-    const { container } = renderApp();
+    const { container } = await renderShell();
     fireEvent.click(toggleButton());
     expect(sidebarVisible()).toBe(true);
     expect(toggleButton().getAttribute("aria-expanded")).toBe("true");
@@ -151,9 +151,9 @@ describe("mobile sidebar", () => {
     expect(backdrop(container)).not.toBeNull();
   });
 
-  it("Escape closes the overlay", () => {
+  it("Escape closes the overlay", async () => {
     mobile();
-    const { container } = renderApp();
+    const { container } = await renderShell();
     fireEvent.click(toggleButton());
     expect(sidebarVisible()).toBe(true);
     fireEvent.keyDown(window, { key: "Escape" });
@@ -161,9 +161,9 @@ describe("mobile sidebar", () => {
     expect(backdrop(container)).toBeNull();
   });
 
-  it("a backdrop click closes the overlay", () => {
+  it("a backdrop click closes the overlay", async () => {
     mobile();
-    const { container } = renderApp();
+    const { container } = await renderShell();
     fireEvent.click(toggleButton());
     expect(sidebarVisible()).toBe(true);
     const overlay = backdrop(container);
@@ -173,36 +173,37 @@ describe("mobile sidebar", () => {
     expect(backdrop(container)).toBeNull();
   });
 
-  it("navigating closes the overlay", () => {
+  it("navigating closes the overlay", async () => {
     mobile();
-    const { container } = renderApp(["/does-not-exist"]);
+    const { container } = await renderShell(["/does-not-exist"]);
+    expect(await screen.findByRole("heading", { name: "Page not found", level: 1 })).toBeDefined();
     fireEvent.click(toggleButton());
     expect(sidebarVisible()).toBe(true);
     fireEvent.click(screen.getByRole("link", { name: "Go to Home" }));
-    expect(screen.getByRole("heading", { name: "Home", level: 1 })).toBeDefined();
+    expect(await screen.findByRole("heading", { name: "Home", level: 1 })).toBeDefined();
     expect(sidebarVisible()).toBe(false);
     expect(backdrop(container)).toBeNull();
   });
 
-  it("tapping the link for the current page also closes the overlay", () => {
+  it("tapping the link for the current page also closes the overlay", async () => {
     mobile();
-    renderApp();
+    await renderShell();
     fireEvent.click(toggleButton());
     expect(sidebarVisible()).toBe(true);
     fireEvent.click(screen.getByRole("link", { name: /Home/ }));
     expect(sidebarVisible()).toBe(false);
   });
 
-  it("leaves the remembered desktop state alone", () => {
+  it("leaves the remembered desktop state alone", async () => {
     // A collapsed desktop state, remembered before going to a small viewport.
     desktop();
-    const first = renderApp();
+    const first = await renderShell();
     fireEvent.click(toggleButton());
     expect(localStorage.getItem("oo.sidebar")).toBe("collapsed");
     first.unmount();
 
     mobile();
-    const second = renderApp();
+    const second = await renderShell();
     expect(sidebarVisible()).toBe(false);
     fireEvent.click(toggleButton());
     expect(sidebarVisible()).toBe(true);
@@ -213,7 +214,7 @@ describe("mobile sidebar", () => {
     second.unmount();
 
     desktop();
-    renderApp();
+    await renderShell();
     expect(sidebarVisible()).toBe(false);
   });
 });
