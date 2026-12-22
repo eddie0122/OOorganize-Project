@@ -8,3 +8,5 @@ coverage/
 data/
 test-results/
 playwright-report/
+.opencode/
+.DS_Store
