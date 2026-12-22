@@ -34,6 +34,16 @@ function contentText(content: unknown): string {
   if (typeof record.text === "string") {
     return record.text + (record.content !== undefined ? contentText(record.content) : "");
   }
+  if (record.type === "inlineEquation") {
+    const props = record.props;
+    if (typeof props === "object" && props !== null) {
+      const formula = (props as Record<string, unknown>).formula;
+      if (typeof formula === "string") {
+        return formula;
+      }
+    }
+    return "";
+  }
   if (Array.isArray(record.rows)) {
     return record.rows
       .map((row) => {

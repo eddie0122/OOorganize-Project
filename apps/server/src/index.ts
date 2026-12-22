@@ -25,6 +25,7 @@ export {
   DocumentSaveError,
   PageDocuments,
   type PageDocumentsLogger,
+  type PageDocumentsOptions,
   PageNotFoundError,
 } from "./documents/PageDocuments.js";
 export { registerPrototypeRoutes } from "./documents/routes.js";

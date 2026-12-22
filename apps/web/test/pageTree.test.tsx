@@ -43,6 +43,29 @@ vi.mock("../src/pages/PrototypePage.js", () => ({
   default: () => <p>Prototype page</p>,
 }));
 
+vi.mock("../src/live/ProductionEditor.js", () => ({
+  ProductionEditor: ({
+    pageId,
+    user,
+  }: {
+    pageId: string;
+    user: { name: string; color: string };
+  }) => (
+    <p
+      data-testid="production-editor"
+      data-page-id={pageId}
+      data-user-name={user.name}
+      data-user-color={user.color}
+    >
+      Editor for {pageId}
+    </p>
+  ),
+  editorUserFromAuth: (user: { name?: string | null; email?: string; id?: string } | null) => ({
+    name: user?.name?.trim() || user?.email?.trim() || "User",
+    color: "#3e6b8c",
+  }),
+}));
+
 const ISO = "2026-12-23T00:00:00.000Z";
 
 function rich(text: string): PageSummary["title"] {
@@ -706,7 +729,8 @@ describe("sidebar page tree UI", () => {
     const view = renderApp(["/"]);
     await screen.findByText("No pages yet");
     fireEvent.click(screen.getByRole("button", { name: "New page" }));
-    expect(await screen.findByRole("heading", { name: "Page new-1", level: 1 })).toBeDefined();
+    const titleField = await screen.findByRole("textbox", { name: "Page title" });
+    expect((titleField as HTMLInputElement).value).toBe("");
     const createCall = stub.calls.find((call) => call.path === "/api/pages");
     expect(createCall?.method).toBe("POST");
     expect(createCall?.body).toEqual({ parentType: "workspace", title: "" });
@@ -775,7 +799,8 @@ describe("sidebar page tree UI", () => {
     fireEvent.click(screen.getByRole("button", { name: "Collapse Root One" }));
     expect(screen.queryByRole("link", { name: "Existing Child" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Add subpage to Root One" }));
-    expect(await screen.findByRole("heading", { name: "Page new-child", level: 1 })).toBeDefined();
+    const titleField = await screen.findByRole("textbox", { name: "Page title" });
+    expect((titleField as HTMLInputElement).value).toBe("");
     const createCall = stub.calls.find((call) => call.path === "/api/pages");
     expect(createCall?.body).toEqual({ parentType: "page", parentId: "r1", title: "" });
     expect(await screen.findByRole("link", { name: "Existing Child" })).toBeDefined();
@@ -800,7 +825,7 @@ describe("sidebar page tree UI", () => {
     await act(async () => {
       pending.resolve(stubJsonResponse({ page: summary({ id: "pending-1", title: [] }) }, 201));
     });
-    expect(await screen.findByRole("heading", { name: "Page pending-1", level: 1 })).toBeDefined();
+    await screen.findByRole("textbox", { name: "Page title" });
     await waitFor(() =>
       expect((screen.getByRole("button", { name: "New page" }) as HTMLButtonElement).disabled).toBe(
         false,
@@ -863,7 +888,7 @@ describe("creating pages during the initial load", () => {
     expect(treeCalls(stub)).toHaveLength(1);
 
     fireEvent.click(screen.getByRole("button", { name: "New page" }));
-    expect(await screen.findByRole("heading", { name: "Page new-1", level: 1 })).toBeDefined();
+    await screen.findByRole("textbox", { name: "Page title" });
     await waitFor(() => expect(treeCalls(stub)).toHaveLength(2));
     expect(screen.getByText("Loading pages…")).toBeDefined();
     expect(screen.queryByText("No pages yet")).toBeNull();

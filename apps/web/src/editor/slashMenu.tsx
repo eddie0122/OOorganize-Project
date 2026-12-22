@@ -97,6 +97,69 @@ function insertColumns(editor: Editor, count: number): void {
   }
 }
 
+function TextIcon({ label }: { label: string }) {
+  return (
+    <span aria-hidden="true" style={{ fontSize: "0.75rem", fontWeight: 600 }}>
+      {label}
+    </span>
+  );
+}
+
+function focusBlockStart(editor: Editor, blockId: string | undefined): void {
+  if (!blockId) {
+    return;
+  }
+  try {
+    editor.setTextCursorPosition(blockId, "start");
+  } catch {
+    // Blocks such as divider have no inline text cursor to focus.
+  }
+}
+
+function mainBlockItems(editor: Editor): DefaultReactSuggestionItem[] {
+  return [
+    {
+      title: "Heading 4",
+      subtext: "Heading with 4 levels",
+      aliases: ["heading 4", "h4", "heading", "제목 4", "제목4"],
+      group: "Subheadings",
+      icon: <TextIcon label="H4" />,
+      onItemClick: () => {
+        const block = insertOrUpdateBlockForSlashMenu(editor, {
+          type: "heading",
+          props: { level: 4 },
+        });
+        focusBlockStart(editor, block.id);
+      },
+    },
+    {
+      title: "Callout",
+      subtext: "Highlighted note with an icon",
+      aliases: ["callout", "note", "highlight", "콜아웃", "콜 아웃", "강조"],
+      group: "Basic blocks",
+      icon: <TextIcon label="💡" />,
+      onItemClick: () => {
+        const block = insertOrUpdateBlockForSlashMenu(editor, {
+          type: "callout",
+          props: { icon: "💡" },
+        });
+        focusBlockStart(editor, block.id);
+      },
+    },
+    {
+      title: "Equation",
+      subtext: "Display equation",
+      aliases: ["equation", "math", "formula", "수식", "방정식"],
+      group: "Advanced",
+      icon: <TextIcon label="∑" />,
+      onItemClick: () => {
+        const block = insertOrUpdateBlockForSlashMenu(editor, { type: "equation" });
+        focusBlockStart(editor, block.id);
+      },
+    },
+  ];
+}
+
 /** The default slash menu plus the two column layouts. */
 export function getSlashMenuItems(editor: Editor): DefaultReactSuggestionItem[] {
   const columnItems: DefaultReactSuggestionItem[] = [
@@ -118,7 +181,12 @@ export function getSlashMenuItems(editor: Editor): DefaultReactSuggestionItem[] 
     },
   ];
 
-  return [...getDefaultReactSlashMenuItems(editor), ...columnItems];
+  const customItems = [...mainBlockItems(editor), ...columnItems];
+  const customTitles = new Set(customItems.map((item) => item.title));
+  const defaultItems = getDefaultReactSlashMenuItems(editor).filter(
+    (item) => !customTitles.has(item.title),
+  );
+  return [...defaultItems, ...customItems];
 }
 
 /** The slash menu controller used in place of BlockNote's default menu. */

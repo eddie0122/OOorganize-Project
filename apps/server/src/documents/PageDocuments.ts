@@ -1,5 +1,12 @@
 import { Hocuspocus, type Document as HocuspocusDocument } from "@hocuspocus/server";
-import { newId, parseId } from "@ooorganize/core";
+import {
+  type AuthUser,
+  can,
+  isWorkspaceRole,
+  newId,
+  parseId,
+  resolveSession,
+} from "@ooorganize/core";
 import {
   blocks,
   type Database,
@@ -17,6 +24,7 @@ import {
 } from "@ooorganize/editor";
 import { and, eq } from "drizzle-orm";
 import * as Y from "yjs";
+import { readSessionToken } from "../auth.js";
 import { saveDocumentWithSnapshot, writeProjectionRows } from "./saveDocument.js";
 
 export class PageNotFoundError extends Error {
@@ -41,6 +49,116 @@ export interface BlockTreeNode extends ProjectedBlock {
 /** The logging shape `PageDocuments` needs, compatible with pino. */
 export interface PageDocumentsLogger {
   warn(obj: Record<string, unknown>, msg?: string): void;
+}
+
+/** Construction options; `allowAnonymous` defaults to false (auth required). */
+export interface PageDocumentsOptions extends PageDocumentsLogger {
+  readonly allowAnonymous?: boolean;
+}
+
+/** Hocuspocus connection context set by `onAuthenticate`. */
+type CollabContext =
+  | { readonly kind: "authenticated"; readonly actor: AuthUser; readonly pageId: string }
+  | { readonly kind: "prototype"; readonly pageId: string };
+
+type ParsedCollabContext =
+  { readonly kind: "empty" } | { readonly kind: "invalid" } | CollabContext;
+
+interface PageAccessRow {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly inTrash: boolean;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseActor(value: unknown): AuthUser | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const { userId, workspaceId, role } = value;
+  if (typeof userId !== "string" || userId.length === 0) {
+    return null;
+  }
+  if (typeof workspaceId !== "string" || workspaceId.length === 0) {
+    return null;
+  }
+  if (!isWorkspaceRole(role)) {
+    return null;
+  }
+  return { userId, workspaceId, role };
+}
+
+/** Defensive parser for untrusted Hocuspocus context values. */
+function parseCollabContext(context: unknown): ParsedCollabContext {
+  if (context === undefined || context === null) {
+    return { kind: "empty" };
+  }
+  if (!isRecord(context)) {
+    return { kind: "invalid" };
+  }
+  if (Object.keys(context).length === 0) {
+    return { kind: "empty" };
+  }
+  const kind = context.kind;
+  if (kind === "authenticated") {
+    const actor = parseActor(context.actor);
+    const pageId = context.pageId;
+    if (actor === null || typeof pageId !== "string" || pageId.length === 0) {
+      return { kind: "invalid" };
+    }
+    return { kind: "authenticated", actor, pageId };
+  }
+  if (kind === "prototype") {
+    const pageId = context.pageId;
+    if (typeof pageId !== "string" || pageId.length === 0) {
+      return { kind: "invalid" };
+    }
+    return { kind: "prototype", pageId };
+  }
+  return { kind: "invalid" };
+}
+
+/** Reads the Cookie header from Hocuspocus request headers without logging it. */
+function readCookieHeader(requestHeaders: unknown): string | undefined {
+  if (!isRecord(requestHeaders)) {
+    return undefined;
+  }
+  const get = requestHeaders.get;
+  if (typeof get !== "function") {
+    return undefined;
+  }
+  try {
+    const value = (get as (name: string) => unknown).call(requestHeaders, "cookie");
+    return typeof value === "string" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Core `can()` check that also refuses trashed pages for every action. */
+function canUsePage(
+  actor: AuthUser,
+  row: PageAccessRow,
+  action: "page.read" | "page.update",
+): boolean {
+  if (row.inTrash !== false) {
+    return false;
+  }
+  return can(actor, action, {
+    type: "page",
+    workspaceId: row.workspaceId,
+    inTrash: row.inTrash,
+  });
+}
+
+/** Fixed-message hook error without stack details in server logs. */
+function safeHookError(message: string): Error {
+  const error = new Error(message);
+  error.stack = `${error.name}: ${message}`;
+  return error;
 }
 
 interface DocumentState {
@@ -132,6 +250,7 @@ export class PageDocuments {
   readonly database: DatabaseHandle | Database;
   private readonly db: Database;
   private readonly logger: PageDocumentsLogger;
+  private readonly allowAnonymous: boolean;
   readonly hocuspocus: Hocuspocus;
 
   private readonly states = new Map<string, DocumentState>();
@@ -140,10 +259,11 @@ export class PageDocuments {
   private allowUnload = false;
   private closePromise: Promise<void> | undefined;
 
-  constructor(database: DatabaseHandle | Database, logger?: PageDocumentsLogger) {
+  constructor(database: DatabaseHandle | Database, options?: PageDocumentsOptions) {
     this.database = database;
     this.db = resolveDatabase(database);
-    this.logger = logger ?? defaultLogger;
+    this.logger = options ?? defaultLogger;
+    this.allowAnonymous = options?.allowAnonymous === true;
     this.hocuspocus = new Hocuspocus({
       name: "OOorganize prototype",
       // Hocuspocus only debounces its own store hook, which is a no-op here;
@@ -153,44 +273,110 @@ export class PageDocuments {
       // Recovery reads deleted items and the edits that were made inside them,
       // so the server must keep deleted content instead of garbage-collecting it.
       yDocOptions: { gc: false, gcFilter: () => true },
-      beforeSync: ({ type, payload, document, connection }) => {
+      beforeSync: async ({ type, payload, document, connection, context }) => {
         // SyncStep1 (a state vector) is not an update. Updates (SyncStep2 and
         // Update) are applied here with recovery before Hocuspocus applies
         // them; applying the same update twice changes nothing in Yjs.
-        if (type === 1 || type === 2) {
-          if (!connection.readOnly) {
-            try {
-              applyUpdateWithRecovery(document as unknown as Y.Doc, payload, {
-                source: "connection",
-                connection,
-              });
-            } catch (error) {
-              const summary = summarizeSaveError(error);
-              this.logger.warn(
-                { pageId: document.name, message: summary.message },
-                "Failed to recover concurrent edits",
-              );
-            }
-          }
+        if (!(type === 1 || type === 2) || connection.readOnly) {
+          return;
         }
-        return Promise.resolve();
+        const parsed = parseCollabContext(context);
+        if (parsed.kind === "invalid") {
+          throw safeHookError("Forbidden");
+        }
+        if (parsed.kind === "authenticated") {
+          if (parsed.pageId !== document.name) {
+            throw safeHookError("Forbidden");
+          }
+          const row = await this.loadPageRowForHook(parsed.pageId);
+          if (
+            row === undefined ||
+            !canUsePage(parsed.actor, row, "page.update") ||
+            row.inTrash !== false
+          ) {
+            throw safeHookError("Forbidden");
+          }
+        } else if (parsed.kind === "prototype" && parsed.pageId !== document.name) {
+          throw safeHookError("Forbidden");
+        }
+        try {
+          applyUpdateWithRecovery(document as unknown as Y.Doc, payload, {
+            source: "connection",
+            connection,
+          });
+        } catch (error) {
+          const summary = summarizeSaveError(error);
+          this.logger.warn(
+            { pageId: document.name, message: summary.message },
+            "Failed to recover concurrent edits",
+          );
+        }
       },
-      onAuthenticate: async ({ documentName }) => {
+      onAuthenticate: async ({ documentName, requestHeaders, token }) => {
         if (this.closing) {
-          throw new Error("Server is closing.");
+          throw safeHookError("Server is closing.");
         }
         const pageId = canonicalPageIdOrNull(documentName);
         if (pageId === null) {
-          throw new Error("Page not found.");
+          throw safeHookError("Page not found.");
         }
-        const rows = await this.db
-          .select({ id: pages.id })
-          .from(pages)
-          .where(and(eq(pages.id, pageId), eq(pages.inTrash, false)))
-          .limit(1);
-        if (rows.length === 0) {
-          throw new Error("Page not found.");
+
+        const cookieToken = readSessionToken(readCookieHeader(requestHeaders));
+        const credential =
+          cookieToken !== null
+            ? cookieToken
+            : typeof token === "string" && token.length > 0
+              ? token
+              : null;
+
+        if (credential !== null) {
+          let resolved: Awaited<ReturnType<typeof resolveSession>>;
+          try {
+            resolved = await resolveSession(this.db, credential);
+          } catch {
+            throw safeHookError("Authentication required.");
+          }
+          if (resolved === null || resolved === undefined) {
+            throw safeHookError("Authentication required.");
+          }
+          const { user, membership } = resolved;
+          if (
+            !isWorkspaceRole(membership.role) ||
+            typeof user?.id !== "string" ||
+            user.id.length === 0 ||
+            typeof membership.workspaceId !== "string" ||
+            membership.workspaceId.length === 0
+          ) {
+            throw safeHookError("Authentication required.");
+          }
+          const actor: AuthUser = {
+            userId: user.id,
+            workspaceId: membership.workspaceId,
+            role: membership.role,
+          };
+          const row = await this.loadPageRowForHook(pageId);
+          if (
+            row === undefined ||
+            row.inTrash !== false ||
+            !canUsePage(actor, row, "page.read") ||
+            !canUsePage(actor, row, "page.update")
+          ) {
+            throw safeHookError("Page not found.");
+          }
+          const result: CollabContext = { kind: "authenticated", actor, pageId };
+          return result;
         }
+
+        if (this.allowAnonymous) {
+          const row = await this.loadPageRowForHook(pageId);
+          if (row === undefined || row.inTrash !== false) {
+            throw safeHookError("Page not found.");
+          }
+          const result: CollabContext = { kind: "prototype", pageId };
+          return result;
+        }
+
+        throw safeHookError("Authentication required.");
       },
       onLoadDocument: async ({ documentName }) => {
         const pageId = canonicalPageIdOrNull(documentName);
@@ -607,6 +793,24 @@ export class PageDocuments {
       }
     }
     return undefined;
+  }
+
+  /** Reads the current page row without a transaction or lock for hook checks. */
+  private async loadPageRowForHook(pageId: string): Promise<PageAccessRow | undefined> {
+    try {
+      const rows = await this.db
+        .select({ id: pages.id, workspaceId: pages.workspaceId, inTrash: pages.inTrash })
+        .from(pages)
+        .where(eq(pages.id, pageId))
+        .limit(1);
+      const row = rows[0];
+      if (row === undefined) {
+        return undefined;
+      }
+      return row;
+    } catch {
+      return undefined;
+    }
   }
 
   private async assertPageExists(pageId: string): Promise<void> {

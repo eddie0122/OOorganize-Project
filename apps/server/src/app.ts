@@ -91,9 +91,10 @@ export async function buildApp({
 
   const pageDocuments = new PageDocuments(database, {
     warn: (obj, msg) => app.log.warn(obj, msg),
+    allowAnonymous: config.prototype,
   });
   app.decorate("pageDocuments", pageDocuments);
-  const collab = config.prototype ? attachCollab(app, pageDocuments) : undefined;
+  const collab = attachCollab(app, pageDocuments);
   if (config.prototype) {
     registerPrototypeRoutes(app, pageDocuments);
   }
@@ -104,7 +105,7 @@ export async function buildApp({
       try {
         await pageDocuments.close();
       } finally {
-        await collab?.close();
+        await collab.close();
       }
     }
   });
