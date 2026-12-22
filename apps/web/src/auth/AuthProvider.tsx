@@ -7,6 +7,7 @@ import {
   useMemo,
   useState,
 } from "react";
+import { useInRouterContext, useLocation } from "react-router";
 import { AuthApiError, fetchAuthStatus, fetchMe, type SessionInfo } from "../api/auth.js";
 
 export type AuthState =
@@ -31,17 +32,40 @@ function errorMessage(error: unknown): string {
   return error instanceof AuthApiError ? error.message : UNEXPECTED_ERROR_MESSAGE;
 }
 
+function isPrototypePath(pathname: string): boolean {
+  return pathname === "/prototype" || pathname.startsWith("/prototype/");
+}
+
 /**
  * Resolves the current auth state once on mount and again on retry. Only a
  * 401 from `/api/auth/me` counts as signed out; outages become a retryable
  * error state. The context value and actions are stable between renders.
+ *
+ * On `/prototype` and `/prototype/*` routes it makes no auth requests and
+ * settles an unresolved loading/error state to signed out; resolved states
+ * (including signed-in) are left untouched. Production routes probe normally.
  */
-export function AuthProvider({ children }: { readonly children: ReactNode }) {
+function AuthProviderCore({
+  isPrototypeRoute,
+  children,
+}: {
+  readonly isPrototypeRoute: boolean;
+  readonly children: ReactNode;
+}) {
   const [state, setState] = useState<AuthState>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: attempt is a refetch trigger
   useEffect(() => {
+    if (isPrototypeRoute) {
+      setState((current) =>
+        current.status === "loading" || current.status === "error"
+          ? { status: "signed-out" }
+          : current,
+      );
+      return;
+    }
+
     const controller = new AbortController();
     setState({ status: "loading" });
 
@@ -64,7 +88,7 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
 
     void resolve();
     return () => controller.abort();
-  }, [attempt]);
+  }, [attempt, isPrototypeRoute]);
 
   const retry = useCallback(() => {
     setAttempt((count) => count + 1);
@@ -84,6 +108,21 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+function RouterAwareAuthProvider({ children }: { readonly children: ReactNode }) {
+  const { pathname } = useLocation();
+  return (
+    <AuthProviderCore isPrototypeRoute={isPrototypePath(pathname)}>{children}</AuthProviderCore>
+  );
+}
+
+export function AuthProvider({ children }: { readonly children: ReactNode }) {
+  const inRouter = useInRouterContext();
+  if (inRouter) {
+    return <RouterAwareAuthProvider>{children}</RouterAwareAuthProvider>;
+  }
+  return <AuthProviderCore isPrototypeRoute={false}>{children}</AuthProviderCore>;
 }
 
 /** The auth context; throws when rendered outside an AuthProvider. */

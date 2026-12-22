@@ -1,4 +1,5 @@
 import { type Browser, type BrowserContext, expect, type Page, test } from "@playwright/test";
+import { type CollabServer, removeServerDir, startCollabServer } from "./collabServer.js";
 
 interface BlockNode {
   id: string;
@@ -21,6 +22,15 @@ const WORKSPACE_NAME = "E2E Workspace";
 const MEMBER_EMAIL = "e2e-member@example.com";
 const MEMBER_NAME = "E2E Member";
 const MEMBER_PASSWORD = "e2e-member-password-123";
+
+let server: CollabServer | undefined;
+
+function currentServer(): CollabServer {
+  if (!server) {
+    throw new Error("production collaboration server was not started");
+  }
+  return server;
+}
 
 function trackErrors(page: Page): string[] {
   const errors: string[] = [];
@@ -106,10 +116,21 @@ async function openPage(
 test.describe("production authenticated collaboration", () => {
   test.describe.configure({ mode: "serial" });
 
-  test("first-run setup, owner creates member, guards and permissions", async ({
-    browser,
-    baseURL,
-  }) => {
+  test.beforeAll(async () => {
+    server = await startCollabServer();
+  });
+
+  test.afterAll(async () => {
+    const active = server;
+    server = undefined;
+    if (active) {
+      await active.stop();
+      await removeServerDir(active.root);
+    }
+  });
+
+  test("first-run setup, owner creates member, guards and permissions", async ({ browser }) => {
+    const baseURL = currentServer().baseURL;
     const contexts: BrowserContext[] = [];
     const tracked: Array<{ page: Page; errors: string[] }> = [];
     try {
@@ -234,8 +255,8 @@ test.describe("production authenticated collaboration", () => {
 
   test("two authenticated browsers edit one page live, title broadcasts and content survives reload", async ({
     browser,
-    baseURL,
   }) => {
+    const baseURL = currentServer().baseURL;
     const contexts: BrowserContext[] = [];
     try {
       const owner = await openPage(browser, baseURL);
@@ -299,9 +320,17 @@ test.describe("production authenticated collaboration", () => {
       await owner.page.getByLabel("Page title").fill("Live Notes");
       await owner.page.getByLabel("Page title").press("Enter");
       await expect(owner.page.getByText("Saved", { exact: true })).toBeVisible();
-      await expect(owner.page.getByRole("link", { name: "Live Notes", exact: true })).toBeVisible();
+      await expect(
+        owner.page
+          .getByRole("region", { name: "Pages" })
+          .getByRole("link", { name: "Live Notes", exact: true }),
+      ).toBeVisible();
       await expect(owner.page).toHaveTitle("Live Notes");
-      await expect(member.page.getByRole("link", { name: "Live Notes", exact: true })).toBeVisible({
+      await expect(
+        member.page
+          .getByRole("region", { name: "Pages" })
+          .getByRole("link", { name: "Live Notes", exact: true }),
+      ).toBeVisible({
         timeout: 10_000,
       });
 
@@ -312,7 +341,11 @@ test.describe("production authenticated collaboration", () => {
         await waitForText(page, "Owner live plus owner");
         await waitForText(page, "Member live plus member");
         await expect(page.getByLabel("Page title")).toHaveValue("Live Notes");
-        await expect(page.getByRole("link", { name: "Live Notes", exact: true })).toBeVisible();
+        await expect(
+          page
+            .getByRole("region", { name: "Pages" })
+            .getByRole("link", { name: "Live Notes", exact: true }),
+        ).toBeVisible();
       }
 
       expect(unexpectedErrors(owner.errors)).toEqual([]);

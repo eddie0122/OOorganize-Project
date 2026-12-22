@@ -1023,18 +1023,19 @@ describe("creating pages during the initial load", () => {
 });
 
 describe("auth gating", () => {
-  it("does not fetch the tree or open SSE when signed out", async () => {
+  it("does not fetch the tree, open SSE, or probe auth on prototype routes", async () => {
     const stub = stubAppFetch({ setupRequired: false, session: null });
     renderApp(["/prototype/editor"]);
     expect(await screen.findByText("Prototype editor")).toBeDefined();
     expect(screen.getByRole("banner")).toBeDefined();
     expect(screen.getByRole("heading", { name: "Pages", level: 2 })).toBeDefined();
-    await waitFor(() => expect(stub.calls.some((call) => call.path === "/api/auth/me")).toBe(true));
     await act(async () => {
       await new Promise((resolve) => {
         setTimeout(resolve, 0);
       });
     });
+    expect(stub.calls.some((call) => call.path === "/api/auth/status")).toBe(false);
+    expect(stub.calls.some((call) => call.path === "/api/auth/me")).toBe(false);
     expect(treeCalls(stub)).toHaveLength(0);
     expect(stub.eventSources).toHaveLength(0);
     expect(screen.queryByRole("button", { name: "New page" })).toBeNull();

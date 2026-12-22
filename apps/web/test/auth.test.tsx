@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { Link, MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App.js";
 import {
@@ -12,6 +12,7 @@ import {
   signIn,
   signOut,
 } from "../src/api/auth.js";
+import { AuthProvider, useOptionalAuth } from "../src/auth/AuthProvider.js";
 import {
   DARK_QUERY,
   MOBILE_QUERY,
@@ -59,6 +60,17 @@ function expectNoStoredSecrets(): void {
   expect(localStorage.length).toBe(0);
   expect(sessionStorage.length).toBe(0);
   expect(document.cookie).not.toContain("oo_session");
+}
+
+function authProbeCalls(stub: ReturnType<typeof stubAppFetch>) {
+  return stub.calls.filter(
+    (candidate) => candidate.path === "/api/auth/status" || candidate.path === "/api/auth/me",
+  );
+}
+
+function OutsideRouterProbe() {
+  const auth = useOptionalAuth();
+  return <p data-testid="auth-status">{auth?.state.status ?? "none"}</p>;
 }
 
 beforeEach(() => {
@@ -264,16 +276,73 @@ describe("auth guards", () => {
   it.each([
     ["/prototype/editor", "Prototype editor"],
     ["/prototype/page/abc", "Prototype page"],
-  ])("keeps %s unguarded when signed out", async (entry, expectedText) => {
+  ])("keeps %s unguarded when signed out without probing auth", async (entry, expectedText) => {
     const stub = stubAppFetch({ setupRequired: false, session: null });
-    renderApp([entry]);
-    expect(await screen.findByText(expectedText)).toBeDefined();
-    expect(screen.getByRole("banner")).toBeDefined();
-    expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
-    expect(screen.queryByRole("heading", { name: "Set up your workspace" })).toBeNull();
-    await waitFor(() => {
-      expect(stub.calls.some((candidate) => candidate.path === "/api/auth/me")).toBe(true);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      renderApp([entry]);
+      expect(await screen.findByText(expectedText)).toBeDefined();
+      expect(screen.getByRole("banner")).toBeDefined();
+      expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
+      expect(screen.queryByRole("heading", { name: "Set up your workspace" })).toBeNull();
+      expect(screen.queryByRole("alert")).toBeNull();
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(authProbeCalls(stub)).toHaveLength(0);
+      expect(stub.eventSources).toHaveLength(0);
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("resumes auth probing on production routes after leaving a prototype route", async () => {
+    const stub = stubAppFetch({ setupRequired: false, session: null });
+    renderApp(["/prototype/editor"]);
+    expect(await screen.findByText("Prototype editor")).toBeDefined();
+    expect(authProbeCalls(stub)).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("link", { name: "Home" }));
+    expect(await screen.findByRole("heading", { name: "Sign in", level: 1 })).toBeDefined();
+    await waitFor(() =>
+      expect(stub.calls.some((candidate) => candidate.path === "/api/auth/status")).toBe(true),
+    );
+    expect(stub.calls.some((candidate) => candidate.path === "/api/auth/me")).toBe(true);
+  });
+
+  it("keeps a signed-in state when navigating into a prototype route", async () => {
+    const stub = stubAppFetch();
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <Link to="/prototype/editor">Open prototype</Link>
+        <App />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole("heading", { name: "Home", level: 1 })).toBeDefined();
+    expect(authProbeCalls(stub)).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("link", { name: "Open prototype" }));
+    expect(await screen.findByText("Prototype editor")).toBeDefined();
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeDefined();
+    expect(screen.getAllByText("Test Workspace").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
     });
+    expect(authProbeCalls(stub)).toHaveLength(2);
+  });
+
+  it("probes auth normally when AuthProvider renders outside a Router", async () => {
+    const stub = stubAppFetch();
+    render(
+      <AuthProvider>
+        <OutsideRouterProbe />
+      </AuthProvider>,
+    );
+    expect(await screen.findByText("signed-in")).toBeDefined();
+    expect(stub.calls.some((candidate) => candidate.path === "/api/auth/status")).toBe(true);
+    expect(stub.calls.some((candidate) => candidate.path === "/api/auth/me")).toBe(true);
   });
 });
 
