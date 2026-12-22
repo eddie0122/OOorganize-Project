@@ -14,6 +14,8 @@ export {
 export {
   blockIds,
   createInitialDocument,
+  createInitialPageContent,
+  type InitialPageContent,
   type ProjectedBlock,
   type ProjectedBlockData,
   projectBlocks,

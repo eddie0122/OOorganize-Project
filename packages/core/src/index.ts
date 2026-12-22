@@ -43,6 +43,34 @@ export {
   verifyPassword,
   WorkspaceNotFoundError,
 } from "./auth.js";
+export { FRACTIONAL_INDEX_ALPHABET, fractionalIndexBetween } from "./fractionalIndex.js";
 export { newId, parseId } from "./ids.js";
+export type { PageErrorCode } from "./pageErrors.js";
+export {
+  PageError,
+  PageForbiddenError,
+  PageNotFoundError,
+  PageValidationError,
+} from "./pageErrors.js";
+export type {
+  CreatePageInput,
+  MovePageTarget,
+  PageJsonValue,
+  PageParentType,
+  PageSummary,
+  PageTitle,
+  PageTitleTextItem,
+  PageTreeNode,
+  PageUpdateInput,
+} from "./pages.js";
+export {
+  createPage,
+  getPageTree,
+  movePage,
+  readPage,
+  titleFromPlainText,
+  titlePlainText,
+  updatePage,
+} from "./pages.js";
 export type { Action, AuthUser, Resource, WorkspaceRole } from "./permissions.js";
 export { can, isWorkspaceRole } from "./permissions.js";

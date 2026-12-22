@@ -67,3 +67,27 @@ export function MonitorIcon({ size }: IconProps = {}) {
     </svg>
   );
 }
+
+export function ChevronRightIcon({ size }: IconProps = {}) {
+  return (
+    <svg {...iconProps(size)} aria-hidden="true">
+      <path d="M6 3.5 10.5 8 6 12.5" />
+    </svg>
+  );
+}
+
+export function PlusIcon({ size }: IconProps = {}) {
+  return (
+    <svg {...iconProps(size)} aria-hidden="true">
+      <path d="M8 3v10M3 8h10" />
+    </svg>
+  );
+}
+
+export function DragHandleIcon({ size }: IconProps = {}) {
+  return (
+    <svg {...iconProps(size)} aria-hidden="true">
+      <path d="M5.5 4.5h5M5.5 8h5M5.5 11.5h5" />
+    </svg>
+  );
+}

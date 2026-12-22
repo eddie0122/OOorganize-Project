@@ -57,7 +57,7 @@ describe("desktop sidebar", () => {
     expect(screen.getByText("OOorganize")).toBeDefined();
     expect(screen.getByRole("link", { name: /Home/ })).toBeDefined();
     expect(screen.getByRole("heading", { name: "Pages", level: 2 })).toBeDefined();
-    expect(screen.getByText("No pages yet")).toBeDefined();
+    expect(await screen.findByText("No pages yet")).toBeDefined();
   });
 
   it("the toggle button collapses and re-expands, and remembers the state", async () => {

@@ -7,6 +7,5 @@
     "tsBuildInfoFile": "./dist/tsconfig.tsbuildinfo",
     "exactOptionalPropertyTypes": false
   },
-  "include": ["src"],
-  "references": [{ "path": "../core" }]
+  "include": ["src"]
 }
