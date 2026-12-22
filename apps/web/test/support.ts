@@ -109,6 +109,56 @@ export interface StubCall {
 /** A stub handler; throw or reject to simulate a network failure. */
 export type StubHandler = (call: StubCall) => Response | Promise<Response>;
 
+type FakeEventListener = (event: { type: string; data: string }) => void;
+
+/**
+ * A controllable stand-in for `EventSource`: records its URL, lets tests
+ * dispatch named events and tracks listener removal and `close()`.
+ */
+export class FakeEventSource {
+  readonly url: string;
+  closed = false;
+  private readonly listeners = new Map<string, Set<FakeEventListener>>();
+
+  constructor(url: string | URL) {
+    this.url = typeof url === "string" ? url : url.toString();
+  }
+
+  addEventListener(type: string, listener: FakeEventListener): void {
+    let set = this.listeners.get(type);
+    if (set === undefined) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  removeEventListener(type: string, listener: FakeEventListener): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  dispatch(type: string, data: string): void {
+    const set = this.listeners.get(type);
+    if (set === undefined) return;
+    const event = { type, data };
+    for (const listener of [...set]) {
+      listener(event);
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+
+  /** Number of currently registered listeners, optionally for one event type. */
+  listenerCount(type?: string): number {
+    if (type !== undefined) return this.listeners.get(type)?.size ?? 0;
+    let total = 0;
+    for (const set of this.listeners.values()) total += set.size;
+    return total;
+  }
+}
+
 export interface StubAppFetchOptions {
   readonly setupRequired?: boolean;
   /** `null` means signed out; omit for the default signed-in owner session. */
@@ -120,6 +170,7 @@ export interface StubAppFetchOptions {
 export interface StubAppFetch {
   readonly fetchMock: ReturnType<typeof vi.fn>;
   readonly calls: StubCall[];
+  readonly eventSources: FakeEventSource[];
   readonly setSession: (session: SessionInfo | null) => void;
   readonly setSetupRequired: (setupRequired: boolean) => void;
 }
@@ -144,10 +195,22 @@ export function stubAppFetch(options: StubAppFetchOptions = {}): StubAppFetch {
     options.session === undefined ? TEST_OWNER_SESSION : options.session;
   const overrides = options.overrides ?? {};
   const calls: StubCall[] = [];
+  const eventSources: FakeEventSource[] = [];
+
+  class StubEventSource extends FakeEventSource {
+    constructor(url: string | URL) {
+      super(url);
+      eventSources.push(this);
+    }
+  }
+  vi.stubGlobal("EventSource", StubEventSource);
 
   function defaultHandler(call: StubCall): Response {
     if (call.method === "GET" && call.path === "/api/health") {
       return stubJsonResponse({ status: "ok", database: "ok", version: "0.0.0" });
+    }
+    if (call.method === "GET" && call.path === "/api/pages/tree") {
+      return stubJsonResponse({ pages: [] });
     }
     if (call.method === "GET" && call.path === "/api/auth/status") {
       return stubJsonResponse({ setupRequired });
@@ -226,6 +289,7 @@ export function stubAppFetch(options: StubAppFetchOptions = {}): StubAppFetch {
   return {
     fetchMock,
     calls,
+    eventSources,
     setSession: (next) => {
       session = next;
     },

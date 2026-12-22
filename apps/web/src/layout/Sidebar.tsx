@@ -1,6 +1,7 @@
 import { NavLink } from "react-router";
 import { useOptionalAuth } from "../auth/AuthProvider.js";
 import { HomeIcon } from "../icons.js";
+import { PageTreeSection } from "../tree/PageTree.js";
 import styles from "./Sidebar.module.css";
 
 interface SidebarProps {
@@ -37,8 +38,7 @@ export function Sidebar({ mobile }: SidebarProps) {
         </NavLink>
       </nav>
       <section className={styles.section} aria-label="Pages">
-        <h2 className={styles.sectionTitle}>Pages</h2>
-        <p className={styles.empty}>No pages yet</p>
+        <PageTreeSection enabled={auth?.state.status === "signed-in"} />
       </section>
     </aside>
   );
