@@ -8,6 +8,13 @@
       "when": 1797658604235,
       "tag": "0000_messy_shaman",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797956006455,
+      "tag": "0001_optimal_guardsmen",
+      "breakpoints": true
     }
   ]
 }

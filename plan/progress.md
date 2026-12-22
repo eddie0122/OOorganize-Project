@@ -43,3 +43,9 @@ Backfill validation evidence on `main`: Node 24.24.0 and pnpm 12.30.1; `pnpm lin
 - Phase 0 is complete on `main`; resume at Phase 1 "Pages and editor", following [plan/phase1.md](phase1.md).
 - Next steps: Phase 1 Task 1 (accounts/sessions and `can()`), on a Phase 1 task branch off `main`.
 - Prototype live routes and `/collab` remain opt-in via `OO_PROTOTYPE=1` until the production page path replaces them; they are unauthenticated and must not become a production bypass.
+
+## Phase 1
+
+| Date | Phase | Task / Subtask | Status | Summary | Evidence |
+|---|---|---|---|---|---|
+| 2026-12-23 | 1 | Task 1 / Subtask 1.1 — Accounts, sessions and owner bootstrap | done | Added `password_credentials`, `sessions` and `workspace_memberships` (generated migration 0001), removed the `db` → `core` dependency cycle via `@ooorganize/db/schema`, and implemented the `@ooorganize/core` auth service (scrypt passwords, SHA-256 session tokens, owner bootstrap, member accounts, sign-in, session resolution/revocation) with tests | branch `phase1/task1-accounts-and-permissions` (commit recorded in git history/PR); `pnpm install --frozen-lockfile` pass, `pnpm --filter @ooorganize/db generate` pass (0001 generated; re-run reports no schema changes), `git diff --exit-code -- packages/db/migrations/0000_messy_shaman.sql packages/db/migrations/meta/0000_snapshot.json` exit 0, `pnpm --filter @ooorganize/db build && pnpm --filter @ooorganize/core build` pass, `pnpm vitest run packages/core/test/auth.test.ts packages/db/test/database.test.ts packages/db/test/auth-schema.test.ts` pass (3 files, 26 tests), `pnpm lint && pnpm typecheck && pnpm test && pnpm build` pass (23 files, 272 tests) |

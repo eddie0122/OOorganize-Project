@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { newId } from "@ooorganize/core";
 import { blocks, createDatabase, documents, pages, users, workspaces } from "@ooorganize/db";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -101,7 +100,7 @@ describe("database", () => {
     expect(document?.updatedAt).toBeInstanceOf(Date);
 
     await db.insert(blocks).values({
-      id: newId(),
+      id: randomUUID(),
       pageId,
       position: 0,
       type: "paragraph",
@@ -218,7 +217,7 @@ describe("database", () => {
       position: "a0",
     });
     await db.insert(documents).values({ pageId, state: new Uint8Array([9]) });
-    await db.insert(blocks).values({ id: newId(), pageId, position: 0, type: "paragraph" });
+    await db.insert(blocks).values({ id: randomUUID(), pageId, position: 0, type: "paragraph" });
 
     await db.delete(pages).where(eq(pages.id, pageId));
     const remainingDocuments = await db
@@ -240,7 +239,7 @@ describe("database", () => {
       createdBy: userId,
     });
     await db.insert(blocks).values({
-      id: newId(),
+      id: randomUUID(),
       pageId: authoredPageId,
       position: 0,
       type: "paragraph",
