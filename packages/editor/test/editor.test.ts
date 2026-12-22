@@ -1,6 +1,5 @@
 // biome-ignore-all lint/style/noNonNullAssertion: tests assert lengths before indexing
 import { BlockNoteEditor } from "@blocknote/core";
-import { parseId } from "@ooorganize/core";
 import { describe, expect, it } from "vitest";
 import {
   blocksToYDoc,
@@ -356,7 +355,6 @@ describe("generated block ids", () => {
     expect(ids).toHaveLength(41);
     expect(new Set(ids).size).toBe(ids.length);
     for (const blockId of ids) {
-      expect(parseId(blockId)).not.toBeNull();
       expect(blockId).toMatch(UUID_V4_PATTERN);
     }
   });

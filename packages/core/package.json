@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@ooorganize/db": "workspace:*",
+    "@ooorganize/editor": "workspace:*",
     "drizzle-orm": "0.45.4"
   }
 }

@@ -114,6 +114,28 @@ export function createInitialDocument(): Uint8Array {
   }
 }
 
+/** The encoded Yjs state for a new page together with its blocks projection. */
+export interface InitialPageContent {
+  state: Uint8Array;
+  blocks: ProjectedBlock[];
+}
+
+/**
+ * Creates the initial Yjs state for a new page (one empty paragraph) and the
+ * matching projection rows for the same document. The state and its blocks
+ * always describe the same generated block id.
+ */
+export function createInitialPageContent(): InitialPageContent {
+  const state = createInitialDocument();
+  const doc = new Y.Doc();
+  try {
+    Y.applyUpdate(doc, state);
+    return { state, blocks: projectBlocks(doc) };
+  } finally {
+    doc.destroy();
+  }
+}
+
 /** Returns the block ids currently in the document, in document order. */
 export function blockIds(doc: Y.Doc): string[] {
   return projectBlocks(doc).map((block) => block.id);
