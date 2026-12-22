@@ -1,8 +1,9 @@
 import { WebSocketStatus } from "@hocuspocus/provider";
 import { canonicalUuid, installMergeRepair } from "@ooorganize/editor";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import * as Y from "yjs";
 import type { AuthUser } from "../api/auth.js";
+import { FileApiError, fileUrl, uploadFileForPage } from "../api/files.js";
 import { PageEditor, type PageEditorUser } from "../editor/PageEditor.js";
 import { PageProvider } from "./PageProvider.js";
 import styles from "./ProductionEditor.module.css";
@@ -48,6 +49,7 @@ const STATUS_TEXT: Record<Exclude<ProductionEditorPhase, "failed">, string> = {
 const AUTH_FAILURE_MESSAGE = "You do not have access to this page, or it no longer exists.";
 const CONNECTION_FAILURE_MESSAGE =
   "Could not connect to the live editor. Check your connection and try again.";
+const UPLOAD_FAILURE_MESSAGE = "Could not upload this file. Please try again.";
 
 function nonEmptyText(value: unknown): string | null {
   if (typeof value !== "string") {
@@ -100,6 +102,20 @@ export function ProductionEditor({ pageId, user }: ProductionEditorProps) {
   const [attempt, setAttempt] = useState(0);
   const currentKey = `${pageId}\u0000${attempt}`;
   const [live, setLive] = useState<LiveState>({ key: currentKey, ...INITIAL_STATE });
+  const uploadFile = useCallback(
+    async (file: File): Promise<string> => {
+      try {
+        const uploaded = await uploadFileForPage(file, pageId);
+        return fileUrl(uploaded.id);
+      } catch (caught) {
+        if (caught instanceof FileApiError) {
+          throw caught;
+        }
+        throw new Error(UPLOAD_FAILURE_MESSAGE);
+      }
+    },
+    [pageId],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -220,7 +236,12 @@ export function ProductionEditor({ pageId, user }: ProductionEditorProps) {
         </div>
       )}
       {view.session && (
-        <PageEditor doc={view.session.doc} provider={awarenessProvider} user={user} />
+        <PageEditor
+          doc={view.session.doc}
+          provider={awarenessProvider}
+          user={user}
+          uploadFile={uploadFile}
+        />
       )}
     </div>
   );

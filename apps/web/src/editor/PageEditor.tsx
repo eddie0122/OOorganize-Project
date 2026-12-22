@@ -46,6 +46,12 @@ export interface PageEditorProps {
   doc: Y.Doc;
   provider?: CollaborationOptions["provider"];
   user?: PageEditorUser;
+  /**
+   * Uploads a file and resolves to its URL. Read through a ref at upload time
+   * so prop identity changes never recreate the editor/collaboration session;
+   * omit it to keep BlockNote's default (no upload) behavior.
+   */
+  uploadFile?: (file: File) => Promise<string>;
 }
 
 const DEFAULT_USER: PageEditorUser = { name: "Local user", color: "#3e6b8c" };
@@ -394,9 +400,14 @@ function TurnIntoControl({ editor }: { editor: Editor }) {
 }
 
 /** The BlockNote editor bound to one Y.Doc, following the app theme live. */
-export function PageEditor({ doc, provider, user }: PageEditorProps) {
+export function PageEditor({ doc, provider, user, uploadFile }: PageEditorProps) {
   const [theme, setTheme] = useState<Theme>(readTheme);
   const activeUser = user ?? DEFAULT_USER;
+  const uploadFileRef = useRef(uploadFile);
+
+  useEffect(() => {
+    uploadFileRef.current = uploadFile;
+  }, [uploadFile]);
 
   const editor = useCreateBlockNote(
     {
@@ -411,6 +422,16 @@ export function PageEditor({ doc, provider, user }: PageEditorProps) {
       disableExtensions: ["history"],
       links: { isValidLink: isSafeLinkHref },
       pasteHandler: parityPasteHandler,
+      ...(uploadFile
+        ? {
+            uploadFile: (file: File): Promise<string> => {
+              const handler = uploadFileRef.current;
+              return handler
+                ? handler(file)
+                : Promise.reject(new Error("Uploads are not available."));
+            },
+          }
+        : {}),
     },
     [doc, provider],
   );

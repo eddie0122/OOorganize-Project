@@ -3,6 +3,7 @@ import { WebSocketStatus } from "@hocuspocus/provider";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuthUser } from "../src/api/auth.js";
+import { FileApiError, type FileSummary } from "../src/api/files.js";
 import {
   collabDocumentName,
   collabUrl,
@@ -76,12 +77,14 @@ const hoisted = vi.hoisted(() => {
     doc: { destroy: () => void };
     provider?: { awareness?: unknown };
     user: { name: string; color: string };
+    uploadFile?: (file: File) => Promise<string>;
   }
 
   const pageEditorProps: CapturedPageEditorProps[] = [];
   const repairs: Array<{ doc: unknown; stop: ReturnType<typeof vi.fn> }> = [];
+  const uploadFileForPage = vi.fn();
 
-  return { FakePageProvider, pageEditorProps, repairs };
+  return { FakePageProvider, pageEditorProps, repairs, uploadFileForPage };
 });
 
 vi.mock("../src/live/PageProvider.js", () => ({
@@ -93,6 +96,7 @@ vi.mock("../src/editor/PageEditor.js", () => ({
     doc: { destroy: () => void };
     provider?: { awareness?: unknown };
     user: { name: string; color: string };
+    uploadFile?: (file: File) => Promise<string>;
   }) => {
     hoisted.pageEditorProps.push(props);
     return (
@@ -102,6 +106,14 @@ vi.mock("../src/editor/PageEditor.js", () => ({
     );
   },
 }));
+
+vi.mock("../src/api/files.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/api/files.js")>();
+  return {
+    ...actual,
+    uploadFileForPage: hoisted.uploadFileForPage,
+  };
+});
 
 vi.mock("@ooorganize/editor", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@ooorganize/editor")>();
@@ -119,6 +131,32 @@ vi.mock("@ooorganize/editor", async (importOriginal) => {
 const PAGE_ID = "AAAAAAAAAAAA4AAA8AAAAAAAAAAAAAAA";
 const CANONICAL_PAGE_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const USER = { name: "Ada Lovelace", color: "#2563eb" };
+const ISO_DATE = "2026-12-23T10:00:00.000Z";
+
+function makeFileSummary(overrides: Partial<FileSummary> = {}): FileSummary {
+  return {
+    id: "file-1",
+    workspaceId: "workspace-test",
+    pageId: PAGE_ID,
+    name: "report.pdf",
+    mimeType: "application/pdf",
+    sizeBytes: 12,
+    checksum: "checksum-abc",
+    createdBy: "user-owner",
+    createdAt: ISO_DATE,
+    updatedAt: ISO_DATE,
+    ...overrides,
+  };
+}
+
+async function catchError(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  throw new Error("expected the promise to reject");
+}
 
 function renderEditor(pageId = PAGE_ID) {
   return render(<ProductionEditor pageId={pageId} user={USER} />);
@@ -144,6 +182,7 @@ afterEach(() => {
   }
   hoisted.pageEditorProps.length = 0;
   hoisted.repairs.length = 0;
+  hoisted.uploadFileForPage.mockReset();
 });
 
 describe("ProductionEditor connection lifecycle", () => {
@@ -344,6 +383,80 @@ describe("ProductionEditor cleanup and page changes", () => {
     expect(screen.getByRole("status").textContent).toBe("Connected");
     expect(lastEditorProps().doc).toBe(second.configuration.document);
     view.unmount();
+  });
+});
+
+describe("ProductionEditor uploads", () => {
+  it("passes a per-page uploadFile callback that uploads and returns an encoded file URL", async () => {
+    renderEditor();
+    const provider = lastProvider();
+    act(() => {
+      provider.emit("synced", { state: true });
+    });
+    const uploadFile = lastEditorProps().uploadFile;
+    expect(uploadFile).toBeDefined();
+    if (!uploadFile) throw new Error("expected uploadFile prop");
+
+    hoisted.uploadFileForPage.mockResolvedValue(makeFileSummary({ id: "file/id 1" }));
+    const file = new File(["bytes"], "a.txt", { type: "text/plain" });
+    const url = await uploadFile(file);
+
+    expect(hoisted.uploadFileForPage).toHaveBeenCalledWith(file, PAGE_ID);
+    expect(url).toBe("/api/files/file%2Fid%201");
+  });
+
+  it("rejects with safe messages for FileApiError and unexpected failures", async () => {
+    renderEditor();
+    const provider = lastProvider();
+    act(() => {
+      provider.emit("synced", { state: true });
+    });
+    const uploadFile = lastEditorProps().uploadFile;
+    if (!uploadFile) throw new Error("expected uploadFile prop");
+    const file = new File(["bytes"], "a.txt", { type: "text/plain" });
+
+    hoisted.uploadFileForPage.mockRejectedValueOnce(
+      new FileApiError("http", "Upload was rejected.", {
+        status: 400,
+        code: "validation_error",
+      }),
+    );
+    const safeError = await catchError(uploadFile(file));
+    expect(safeError).toBeInstanceOf(FileApiError);
+    expect((safeError as FileApiError).message).toBe("Upload was rejected.");
+
+    hoisted.uploadFileForPage.mockRejectedValueOnce(new Error("raw secret"));
+    const unexpected = await catchError(uploadFile(file));
+    expect(unexpected).toBeInstanceOf(Error);
+    expect((unexpected as Error).message).toBe("Could not upload this file. Please try again.");
+    expect((unexpected as Error).message).not.toContain("raw secret");
+  });
+
+  it("keeps the upload callback stable for the same page and recreates it for a new page", async () => {
+    const view = renderEditor("page-a");
+    const firstProvider = lastProvider();
+    act(() => {
+      firstProvider.emit("synced", { state: true });
+    });
+    const firstUpload = lastEditorProps().uploadFile;
+    expect(firstUpload).toBeDefined();
+
+    view.rerender(<ProductionEditor pageId="page-a" user={USER} />);
+    expect(lastEditorProps().uploadFile).toBe(firstUpload);
+
+    view.rerender(<ProductionEditor pageId="page-b" user={USER} />);
+    const secondProvider = lastProvider();
+    act(() => {
+      secondProvider.emit("synced", { state: true });
+    });
+    const secondUpload = lastEditorProps().uploadFile;
+    if (!secondUpload) throw new Error("expected uploadFile prop");
+    expect(secondUpload).not.toBe(firstUpload);
+
+    hoisted.uploadFileForPage.mockResolvedValue(makeFileSummary());
+    const file = new File(["bytes"], "a.txt", { type: "text/plain" });
+    await secondUpload(file);
+    expect(hoisted.uploadFileForPage).toHaveBeenCalledWith(file, "page-b");
   });
 });
 
