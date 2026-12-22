@@ -1,0 +1,45 @@
+# Project progress
+
+Append-only log of project progress for OOorganize. This file records what was delivered, the evidence for it, and where work resumes; it is the running history alongside [plan/plan.md](plan.md) and each phase's short plan.
+
+## Append-only convention
+
+- New entries are appended at the end. Earlier entries are never edited or deleted. A correction is a new entry that references the earlier one.
+- Every entry records:
+  - **Date** (`YYYY-MM-DD`)
+  - **Phase**, and **task and subtask** (or task-level milestone)
+  - **Status**: `in-progress`, `done`, `blocked`, or `reverted`
+  - **Summary** of what changed
+  - **Evidence**: commit hash(es), PR number when merged, validation commands and results
+- Each approved subtask appends an entry when it is committed; each completed project task records its merge into `main`. Phase 1 work follows the same convention.
+
+Copyable entry template:
+
+```markdown
+| Date | Phase | Task / Subtask | Status | Summary | Evidence |
+|---|---|---|---|---|---|
+| YYYY-MM-DD | 1 | Task N / Subtask N.M | done | <what changed> | <commit hash(es)>, <PR # if merged>, `<validation commands>` -> <results> |
+```
+
+## Phase 0 completion (backfilled)
+
+Backfilled on 2026-12-23 from the completed `main` history and baseline validation. Backfill dates below are the date of this log entry, not original per-task completion dates. PRs #1 and #2 are merged into `main`.
+
+| Date | Phase | Task / Subtask | Status | Summary | Evidence |
+|---|---|---|---|---|---|
+| 2026-12-23 (backfilled) | 0 | Task 1 — Scaffold | done | pnpm workspace, strict TypeScript, Biome, Vitest, root scripts (`lint`, `typecheck`, `test`, `build`), `.gitignore` | `1aedc9f` |
+| 2026-12-23 (backfilled) | 0 | Task 2 — Database layer | done | `packages/db`: Drizzle schema for users, workspaces, pages, documents and blocks; migrations; Postgres and PGlite drivers; one test suite that runs on either | `e14b3d5` |
+| 2026-12-23 (backfilled) | 0 | Task 3 — Server shell | done | `apps/server`: config from env, health check, error format, serves the web build | `6f64a8b` |
+| 2026-12-23 (backfilled) | 0 | Task 4 — Web shell | done | `apps/web`: routing, sidebar and page layout, light and dark themes | `210d107` |
+| 2026-12-23 (backfilled) | 0 | Task 5 — Docker | done | Multi-stage image, `compose.yaml` with app and Postgres, volumes, default port 7788 | `c6b64d8` |
+| 2026-12-23 (backfilled) | 0 | Task 6 — Prototype: editor | done | BlockNote with UUID block ids, our own columns, toggles with nested content, Korean/Japanese/Chinese typing | `3d0f6ff` |
+| 2026-12-23 (backfilled) | 0 | Task 7 — Prototype: editing plus API | done | Two clients and a server-side API write edit the same page at once; the `blocks` table matches afterwards and survives a restart; live-editing repair and lost-edit recovery | `c26ae60`, `d1ce0c6`, `808532b`, `dde2b27`, `8184e53` |
+| 2026-12-23 (backfilled) | 0 | Task 8 — Docs | done | `docs/architecture.md` (the six rules and prototype findings), `docs/parity.md`, README | `28fc558` |
+
+Backfill validation evidence on `main`: Node 24.24.0 and pnpm 12.30.1; `pnpm lint`, `pnpm typecheck`, `pnpm test` (21 files, 256 tests) and `pnpm build` all pass. PRs #1 and #2 are merged.
+
+## Current resume point
+
+- Phase 0 is complete on `main`; resume at Phase 1 "Pages and editor", following [plan/phase1.md](phase1.md).
+- Next steps: Phase 1 Task 1 (accounts/sessions and `can()`), on a Phase 1 task branch off `main`.
+- Prototype live routes and `/collab` remain opt-in via `OO_PROTOTYPE=1` until the production page path replaces them; they are unauthenticated and must not become a production bypass.
