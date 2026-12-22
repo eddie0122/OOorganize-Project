@@ -44,3 +44,5 @@ export {
   WorkspaceNotFoundError,
 } from "./auth.js";
 export { newId, parseId } from "./ids.js";
+export type { Action, AuthUser, Resource, WorkspaceRole } from "./permissions.js";
+export { can, isWorkspaceRole } from "./permissions.js";
