@@ -8,13 +8,20 @@ import { fetchPageTree, type PageTreeNode } from "../api/pages.js";
 import { buildBreadcrumbs } from "./breadcrumbModel.js";
 import styles from "./PageNavigation.module.css";
 
-export function Breadcrumbs({ pageId }: { readonly pageId: string }) {
+export interface BreadcrumbsProps {
+  readonly pageId: string;
+  readonly onBreadcrumbTextChange?: (text: string) => void;
+}
+
+export function Breadcrumbs({ pageId, onBreadcrumbTextChange }: BreadcrumbsProps) {
   const [tree, setTree] = useState<PageTreeNode[]>([]);
+  const [treePageId, setTreePageId] = useState(pageId);
   const sequenceRef = useRef(0);
 
   useEffect(() => {
     const sequence = ++sequenceRef.current;
     setTree([]);
+    setTreePageId(pageId);
     if (pageId.length === 0) return;
     const controller = new AbortController();
 
@@ -33,7 +40,16 @@ export function Breadcrumbs({ pageId }: { readonly pageId: string }) {
     };
   }, [pageId]);
 
-  const items = buildBreadcrumbs(tree, pageId);
+  const currentTree = treePageId === pageId ? tree : [];
+  const items = buildBreadcrumbs(currentTree, pageId);
+  const breadcrumbText = items
+    .map((item) => (item.title.length > 0 ? item.title : "Untitled"))
+    .join("\n");
+
+  useEffect(() => {
+    onBreadcrumbTextChange?.(breadcrumbText);
+  }, [breadcrumbText, onBreadcrumbTextChange]);
+
   if (items.length <= 1) return null;
 
   const current = items[items.length - 1];

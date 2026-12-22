@@ -166,8 +166,236 @@
   color: var(--color-text-muted);
 }
 
+.editor :global(.oo-child-page) {
+  min-width: 0;
+  padding: var(--space-1) 0;
+}
+
+.editor :global(.oo-child-page-link) {
+  color: var(--color-accent);
+  font-family: var(--font-ui);
+  font-size: var(--text-ui);
+  overflow-wrap: anywhere;
+}
+
+.editor :global(a.oo-child-page-link) {
+  text-decoration: underline;
+}
+
+.editor :global(.oo-breadcrumb) {
+  min-width: 0;
+  padding: var(--space-1) 0;
+  color: var(--color-text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.editor :global(.oo-toc) {
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-ui);
+}
+
+.editor :global(.oo-toc ul) {
+  margin: 0;
+  padding-left: var(--space-5);
+}
+
+.editor :global(.oo-toc li) {
+  overflow-wrap: anywhere;
+}
+
+.editor :global(.oo-bookmark) {
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface);
+  font-family: var(--font-ui);
+  font-size: var(--text-ui);
+}
+
+.editor :global(.oo-bookmark-link) {
+  display: block;
+  color: var(--color-accent);
+  overflow-wrap: anywhere;
+}
+
+.editor :global(.oo-embed) {
+  min-width: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface);
+  color: var(--color-text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+}
+
+.editor :global(.oo-embed iframe) {
+  display: block;
+  width: 100%;
+  min-height: 200px;
+  aspect-ratio: 16 / 9;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg);
+}
+
+.dialogBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  background-color: var(--color-overlay-backdrop);
+}
+
+.dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: 100%;
+  max-width: 28rem;
+  max-height: calc(100vh - var(--space-6));
+  overflow: auto;
+  padding: var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-ui);
+  box-shadow: var(--shadow-overlay);
+}
+
+.dialogHeading {
+  margin: 0;
+  color: var(--color-text);
+  font-size: var(--text-lg);
+}
+
+.dialogEmpty {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--text-ui);
+}
+
+.dialogList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: auto;
+}
+
+.dialogOption {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-ui);
+  text-align: left;
+  cursor: pointer;
+}
+
+.dialogOption:hover {
+  background-color: var(--color-hover);
+}
+
+.dialogForm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.dialogField {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.dialogLabel {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+.dialogInput {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-ui);
+}
+
+.dialogActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.dialogSubmit,
+.dialogCancel {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-ui);
+  cursor: pointer;
+}
+
+.dialogSubmit {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.dialogSubmit:hover,
+.dialogCancel:hover {
+  background-color: var(--color-hover);
+}
+
+.dialogSubmit:hover {
+  color: var(--color-text);
+}
+
+.dialogError {
+  margin: 0;
+  color: var(--color-danger);
+  font-size: var(--text-sm);
+}
+
+.dialogOption:focus-visible,
+.dialogSubmit:focus-visible,
+.dialogCancel:focus-visible,
+.dialogInput:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
 @media (max-width: 767px) {
   .editor :global(.oo-callout) {
     padding: var(--space-2) var(--space-3);
+  }
+
+  .dialog {
+    max-width: none;
   }
 }

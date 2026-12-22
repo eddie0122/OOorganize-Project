@@ -17,6 +17,7 @@ type FailureKind = "auth" | "connection";
 export interface ProductionEditorProps {
   pageId: string;
   user: PageEditorUser;
+  breadcrumbText?: string;
 }
 
 interface LiveSession {
@@ -127,7 +128,7 @@ const INITIAL_STATE: Omit<LiveState, "key"> = {
  * per page id and attempt, mounts PageEditor only after the first sync, keeps
  * the editor mounted across reconnects and exposes a retryable safe failure.
  */
-export function ProductionEditor({ pageId, user }: ProductionEditorProps) {
+export function ProductionEditor({ pageId, user, breadcrumbText }: ProductionEditorProps) {
   const [attempt, setAttempt] = useState(0);
   const [mentionPages, setMentionPages] = useState<readonly MentionPage[]>([]);
   const currentKey = `${pageId}\u0000${attempt}`;
@@ -291,6 +292,7 @@ export function ProductionEditor({ pageId, user }: ProductionEditorProps) {
           user={user}
           uploadFile={uploadFile}
           mentionPages={mentionPages}
+          breadcrumbText={breadcrumbText}
         />
       )}
     </div>

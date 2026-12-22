@@ -29,15 +29,18 @@ vi.mock("../src/live/ProductionEditor.js", () => ({
   ProductionEditor: ({
     pageId,
     user,
+    breadcrumbText,
   }: {
     pageId: string;
     user: { name: string; color: string };
+    breadcrumbText?: string;
   }) => (
     <p
       data-testid="production-editor"
       data-page-id={pageId}
       data-user-name={user.name}
       data-user-color={user.color}
+      data-breadcrumb-text={breadcrumbText ?? ""}
     >
       Editor for {pageId}
     </p>
@@ -232,6 +235,46 @@ describe("page shell loading and ready views", () => {
     expect(screen.getByTestId("production-editor").getAttribute("data-user-name")).toBe("User");
     await waitFor(() => expect(document.title).toBe("Untitled"));
     expect(screen.queryByText("Test Workspace")).toBeNull();
+  });
+});
+
+describe("page breadcrumb text wiring", () => {
+  it("passes tree breadcrumb labels to ProductionEditor and resets on page change", async () => {
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/a": () => pageResponse({ id: "a", title: rich("Page A") }),
+        "GET /api/pages/b": () => pageResponse({ id: "b", title: rich("Page B") }),
+        "GET /api/pages/tree": () =>
+          treeResponse([
+            treeNode({ id: "root", title: rich("Root") }, [
+              treeNode({
+                id: "a",
+                title: rich("Page A"),
+                parentType: "page",
+                parentId: "root",
+              }),
+            ]),
+          ]),
+      },
+    });
+    renderPageSwitcher("/p/a");
+    await screen.findByRole("textbox", { name: "Page title" });
+    await waitFor(() =>
+      expect(screen.getByTestId("production-editor").getAttribute("data-breadcrumb-text")).toBe(
+        "Root\nPage A",
+      ),
+    );
+    expect(treeCalls(stub)).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("link", { name: "Go to B" }));
+    const nextInput = (await screen.findByRole("textbox", {
+      name: "Page title",
+    })) as HTMLInputElement;
+    await waitFor(() => expect(nextInput.value).toBe("Page B"));
+    await waitFor(() =>
+      expect(screen.getByTestId("production-editor").getAttribute("data-breadcrumb-text")).toBe(""),
+    );
+    await waitFor(() => expect(treeCalls(stub)).toHaveLength(2));
   });
 });
 

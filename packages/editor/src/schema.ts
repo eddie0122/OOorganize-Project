@@ -1,9 +1,16 @@
 import { BlockNoteSchema, defaultBlockSpecs, defaultInlineContentSpecs } from "@blocknote/core";
 import { columnListSpec, columnSpec } from "./columns.js";
+import {
+  bookmarkSpec,
+  breadcrumbSpec,
+  childPageSpec,
+  embedSpec,
+  tableOfContentsSpec,
+} from "./extraBlocks.js";
 import { calloutSpec, equationSpec, inlineEquationSpec } from "./mainBlocks.js";
 import { dateMentionSpec, pageMentionSpec } from "./mentions.js";
 
-/** The shared block schema: BlockNote's defaults, our columns, callout and equations. */
+/** The shared block schema: BlockNote's defaults, our columns, blocks and mentions. */
 export const editorSchema = BlockNoteSchema.create({
   blockSpecs: {
     ...defaultBlockSpecs,
@@ -11,6 +18,11 @@ export const editorSchema = BlockNoteSchema.create({
     column: columnSpec,
     callout: calloutSpec,
     equation: equationSpec,
+    childPage: childPageSpec,
+    breadcrumb: breadcrumbSpec,
+    tableOfContents: tableOfContentsSpec,
+    bookmark: bookmarkSpec,
+    embed: embedSpec,
   },
   inlineContentSpecs: {
     ...defaultInlineContentSpecs,

@@ -82,6 +82,7 @@ const hoisted = vi.hoisted(() => {
     user: { name: string; color: string };
     uploadFile?: (file: File) => Promise<string>;
     mentionPages?: Array<{ id: string; title: string }>;
+    breadcrumbText?: string;
   }
 
   const pageEditorProps: CapturedPageEditorProps[] = [];
@@ -102,10 +103,15 @@ vi.mock("../src/editor/PageEditor.js", () => ({
     user: { name: string; color: string };
     uploadFile?: (file: File) => Promise<string>;
     mentionPages?: Array<{ id: string; title: string }>;
+    breadcrumbText?: string;
   }) => {
     hoisted.pageEditorProps.push(props);
     return (
-      <p data-testid="production-page-editor" data-user-name={props.user.name}>
+      <p
+        data-testid="production-page-editor"
+        data-user-name={props.user.name}
+        data-breadcrumb-text={props.breadcrumbText ?? ""}
+      >
         Editor {props.user.name}
       </p>
     );
@@ -656,5 +662,31 @@ describe("ProductionEditor mention pages", () => {
 
     view.unmount();
     expect(signals[2]?.aborted).toBe(true);
+  });
+});
+
+describe("ProductionEditor breadcrumb text", () => {
+  it("forwards breadcrumbText and updates it without recreating the doc or provider", () => {
+    const view = render(
+      <ProductionEditor pageId={PAGE_ID} user={USER} breadcrumbText={"Root\nChild"} />,
+    );
+    const provider = lastProvider();
+    act(() => {
+      provider.emit("synced", { state: true });
+    });
+    expect(lastEditorProps().breadcrumbText).toBe("Root\nChild");
+    expect(screen.getByTestId("production-page-editor").getAttribute("data-breadcrumb-text")).toBe(
+      "Root\nChild",
+    );
+    const firstDoc = lastEditorProps().doc;
+
+    view.rerender(
+      <ProductionEditor pageId={PAGE_ID} user={USER} breadcrumbText={"Root\nChild\nGrandchild"} />,
+    );
+    expect(hoisted.FakePageProvider.instances).toHaveLength(1);
+    expect(lastProvider()).toBe(provider);
+    expect(lastEditorProps().doc).toBe(firstDoc);
+    expect(lastEditorProps().breadcrumbText).toBe("Root\nChild\nGrandchild");
+    expect(lastEditorProps().mentionPages).toEqual([]);
   });
 });

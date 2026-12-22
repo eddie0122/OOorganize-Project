@@ -1,5 +1,6 @@
 import {
   type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -105,6 +106,10 @@ export function PagePage() {
   const [moveSelected, setMoveSelected] = useState<string | null>(null);
   const [movePending, setMovePending] = useState(false);
   const [moveError, setMoveError] = useState<string | null>(null);
+  const [breadcrumbText, setBreadcrumbText] = useState("");
+  const handleBreadcrumbTextChange = useCallback((text: string) => {
+    setBreadcrumbText(typeof text === "string" ? text : "");
+  }, []);
 
   const draftRef = useRef("");
   const savedTitleRef = useRef("");
@@ -167,6 +172,7 @@ export function PagePage() {
     setMoveSelected(null);
     setMovePending(false);
     setMoveError(null);
+    setBreadcrumbText("");
 
     getPage(pageId, controller.signal)
       .then((page) => {
@@ -862,7 +868,9 @@ export function PagePage() {
           )}
         </section>
       )}
-      {!isTrashed && <Breadcrumbs pageId={pageId} />}
+      {!isTrashed && (
+        <Breadcrumbs pageId={pageId} onBreadcrumbTextChange={handleBreadcrumbTextChange} />
+      )}
       {cover !== null && <img className={styles.cover} src={cover} alt="Page cover" />}
       <div className={styles.header}>
         {workspaceName !== null && <p className={styles.meta}>{workspaceName}</p>}
@@ -1131,7 +1139,7 @@ export function PagePage() {
           data-testid="page-editor-slot"
           className={contentClasses.join(" ")}
         >
-          <ProductionEditor pageId={pageId} user={editorUser} />
+          <ProductionEditor pageId={pageId} user={editorUser} breadcrumbText={breadcrumbText} />
         </section>
       )}
     </article>
