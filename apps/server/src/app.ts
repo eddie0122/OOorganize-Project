@@ -5,6 +5,7 @@ import fastifyStatic from "@fastify/static";
 import { newId } from "@ooorganize/core";
 import type { DatabaseHandle } from "@ooorganize/db";
 import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
+import { registerAuth } from "./auth.js";
 import type { ServerConfig } from "./config.js";
 import { attachCollab } from "./documents/collab.js";
 import { PageDocuments } from "./documents/PageDocuments.js";
@@ -80,6 +81,7 @@ export async function buildApp({
   });
 
   registerApiErrors(app);
+  registerAuth(app, database.db);
 
   const pageDocuments = new PageDocuments(database, {
     warn: (obj, msg) => app.log.warn(obj, msg),

@@ -1,4 +1,5 @@
 import { NavLink } from "react-router";
+import { useOptionalAuth } from "../auth/AuthProvider.js";
 import { HomeIcon } from "../icons.js";
 import styles from "./Sidebar.module.css";
 
@@ -7,8 +8,12 @@ interface SidebarProps {
   mobile: boolean;
 }
 
-/** The navigation sidebar: app name, Home link and the pages section. */
+/** The navigation sidebar: app name, workspace name, Home link and the pages section. */
 export function Sidebar({ mobile }: SidebarProps) {
+  const auth = useOptionalAuth();
+  const workspaceName =
+    auth?.state.status === "signed-in" ? auth.state.session.workspace.name : null;
+
   return (
     <aside
       id="sidebar"
@@ -17,6 +22,7 @@ export function Sidebar({ mobile }: SidebarProps) {
     >
       <div className={styles.brand}>
         <span className={styles.appName}>OOorganize</span>
+        {workspaceName !== null && <span className={styles.workspaceName}>{workspaceName}</span>}
       </div>
       <nav className={styles.nav} aria-label="Main">
         <NavLink

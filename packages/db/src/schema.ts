@@ -1,4 +1,4 @@
-import { newId } from "@ooorganize/core";
+import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -35,6 +35,10 @@ const timestamps = {
   createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
 };
+
+function newId(): string {
+  return randomUUID();
+}
 
 export const users = pgTable(
   "users",
@@ -137,5 +141,58 @@ export const blocks = pgTable(
   },
   (table) => [
     index("blocks_page_parent_idx").on(table.pageId, table.parentBlockId, table.position),
+  ],
+);
+
+export const passwordCredentials = pgTable("password_credentials", {
+  userId: uuid("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  passwordHash: text("password_hash").notNull(),
+  ...timestamps,
+});
+
+export const sessions = pgTable(
+  "sessions",
+  {
+    id: uuid("id").primaryKey().$defaultFn(newId),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    tokenHash: text("token_hash").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true, mode: "date" })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("sessions_token_hash_key").on(table.tokenHash),
+    index("sessions_user_id_idx").on(table.userId),
+    index("sessions_expires_at_idx").on(table.expiresAt),
+  ],
+);
+
+export const workspaceMemberships = pgTable(
+  "workspace_memberships",
+  {
+    id: uuid("id").primaryKey().$defaultFn(newId),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    role: text("role").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("workspace_memberships_workspace_user_key").on(table.workspaceId, table.userId),
+    index("workspace_memberships_user_id_idx").on(table.userId),
+    check("workspace_memberships_role_check", sql`${table.role} in ('owner', 'member')`),
+    // Phase 1 single bootstrap owner; relaxable later when multi-owner/team sharing arrives.
+    uniqueIndex("workspace_memberships_single_owner_idx")
+      .on(table.role)
+      .where(sql`${table.role} = 'owner'`),
   ],
 );

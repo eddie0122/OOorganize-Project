@@ -15,5 +15,9 @@
   },
   "scripts": {
     "build": "tsc -b"
+  },
+  "dependencies": {
+    "@ooorganize/db": "workspace:*",
+    "drizzle-orm": "0.45.4"
   }
 }
