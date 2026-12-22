@@ -43,6 +43,25 @@ export {
   verifyPassword,
   WorkspaceNotFoundError,
 } from "./auth.js";
+export type { FileErrorCode } from "./fileErrors.js";
+export {
+  FileError,
+  FileForbiddenError,
+  FileNotFoundError,
+  FileValidationError,
+} from "./fileErrors.js";
+export type { CreateFileInput, FileStorage, FileSummary } from "./files.js";
+export {
+  createFile,
+  createLocalFileStorage,
+  getFile,
+  MAX_FILE_BYTES,
+  MAX_FILENAME_LENGTH,
+  MAX_MIME_TYPE_LENGTH,
+  normalizeMimeType,
+  readFileContent,
+  sanitizeFileName,
+} from "./files.js";
 export { FRACTIONAL_INDEX_ALPHABET, fractionalIndexBetween } from "./fractionalIndex.js";
 export { newId, parseId } from "./ids.js";
 export type { PageErrorCode } from "./pageErrors.js";
