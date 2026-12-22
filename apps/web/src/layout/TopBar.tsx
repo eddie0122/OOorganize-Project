@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { useLocation, useMatch, useNavigate } from "react-router";
 import { AuthApiError, signOut as signOutRequest } from "../api/auth.js";
 import { useOptionalAuth } from "../auth/AuthProvider.js";
-import { MenuIcon } from "../icons.js";
+import { MenuIcon, SearchIcon } from "../icons.js";
+import { SearchDialog } from "../search/SearchDialog.js";
 import { ThemeControl } from "../theme/ThemeControl.js";
 import styles from "./TopBar.module.css";
 
@@ -21,11 +22,19 @@ export function TopBar({ sidebarOpen, onToggleSidebar }: TopBarProps) {
   const auth = useOptionalAuth();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
   const mountedRef = useRef(true);
+  const searchButtonRef = useRef<HTMLButtonElement | null>(null);
   // Take the id from the router: it decodes safely (malformed escapes stay
   // raw) and matches case-insensitively, exactly like the page route.
   const pageMatch = useMatch("/p/:pageId");
-  const pageName = pathname === "/" ? "Home" : (pageMatch?.params.pageId ?? "Not found");
+  const trashMatch = useMatch("/trash");
+  const pageName =
+    pathname === "/"
+      ? "Home"
+      : trashMatch !== null
+        ? "Trash"
+        : (pageMatch?.params.pageId ?? "Not found");
 
   useEffect(() => {
     mountedRef.current = true;
@@ -61,6 +70,21 @@ export function TopBar({ sidebarOpen, onToggleSidebar }: TopBarProps) {
         : session.user.email
       : null;
 
+  // Ctrl+K / Cmd+K opens the search dialog while signed in. Composition, held
+  // keys and AltGr (which reports ctrlKey plus altKey) are ignored.
+  useEffect(() => {
+    if (session === null) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.isComposing || event.altKey || event.repeat) return;
+      if (!event.ctrlKey && !event.metaKey) return;
+      if (event.key.toLowerCase() !== "k" && event.code !== "KeyK") return;
+      event.preventDefault();
+      setSearchOpen(true);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [session]);
+
   return (
     <header className={styles.topBar}>
       <button
@@ -74,6 +98,22 @@ export function TopBar({ sidebarOpen, onToggleSidebar }: TopBarProps) {
         <MenuIcon />
       </button>
       <span className={styles.pageName}>{pageName}</span>
+      {session !== null && (
+        <button
+          ref={searchButtonRef}
+          type="button"
+          className={styles.searchButton}
+          aria-label="Search"
+          aria-keyshortcuts="Control+K Meta+K"
+          onClick={() => {
+            searchButtonRef.current?.focus();
+            setSearchOpen(true);
+          }}
+        >
+          <SearchIcon />
+          <span>Search</span>
+        </button>
+      )}
       {session !== null && (
         <div className={styles.account}>
           <span className={styles.accountText}>
@@ -96,6 +136,7 @@ export function TopBar({ sidebarOpen, onToggleSidebar }: TopBarProps) {
         </div>
       )}
       <ThemeControl />
+      <SearchDialog open={session !== null && searchOpen} onClose={() => setSearchOpen(false)} />
     </header>
   );
 }

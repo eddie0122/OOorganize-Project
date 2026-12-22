@@ -21,6 +21,7 @@ import {
   computeDropMode,
   findPageNode,
   isDescendant,
+  removePageSubtree,
   resolveDropRequest,
   sortSiblings,
 } from "../src/tree/treeModel.js";
@@ -249,6 +250,33 @@ describe("page title and event helpers", () => {
       parsePageEvent("page.created", JSON.stringify({ type: "page.created", page: { id: "p1" } })),
     ).toBeNull();
     expect(parsePageEvent("page.created", 123)).toBeNull();
+  });
+
+  it("parses trash lifecycle SSE events and removes page subtrees immutably", () => {
+    const page = summary({ id: "p1", inTrash: true, trashedAt: ISO });
+    for (const type of ["page.trashed", "page.restored", "page.deleted"] as const) {
+      const parsed = parsePageEvent(type, JSON.stringify({ type, page }));
+      expect(parsed?.type).toBe(type);
+      expect(parsePageEvent(type, JSON.stringify({ type: "page.created", page }))).toBeNull();
+      expect(parsePageEvent(type, "{not json")).toBeNull();
+    }
+    const pages: PageTreeNode[] = [
+      node({ id: "r1", position: "a0" }),
+      node({
+        id: "r2",
+        position: "a1",
+        children: [node({ id: "c1", parentType: "page", parentId: "r2" })],
+      }),
+      node({ id: "r3", position: "a2" }),
+    ];
+    const snapshot = JSON.stringify(pages);
+    const removed = removePageSubtree(pages, "r2");
+    expect(removed.map((item) => item.id)).toEqual(["r1", "r3"]);
+    expect(findPageNode(removed, "c1")).toBeNull();
+    expect(JSON.stringify(pages)).toBe(snapshot);
+    const missing = removePageSubtree(pages, "missing");
+    expect(missing.map((item) => item.id)).toEqual(["r1", "r2", "r3"]);
+    expect(missing).not.toBe(pages);
   });
 });
 

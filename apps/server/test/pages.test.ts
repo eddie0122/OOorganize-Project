@@ -1,6 +1,8 @@
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { fractionalIndexBetween, newId } from "@ooorganize/core";
-import { blocks, documents, pages, workspaces } from "@ooorganize/db/schema";
-import { SESSION_COOKIE_NAME } from "@ooorganize/server";
+import { blocks, documents, files, pages, workspaces } from "@ooorganize/db/schema";
+import { type PageEvent, SESSION_COOKIE_NAME } from "@ooorganize/server";
 import { eq } from "drizzle-orm";
 import type { InjectOptions } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
@@ -362,6 +364,80 @@ async function trashPage(fixture: AppFixture, pageId: string): Promise<Date> {
     .set({ inTrash: true, trashedAt })
     .where(eq(pages.id, pageId));
   return trashedAt;
+}
+
+async function postTrash(fixture: AppFixture, token: string, pageId: string): Promise<ApiResponse> {
+  return fixture.app.inject({
+    method: "POST",
+    url: `/api/pages/${pageId}/trash`,
+    headers: authHeaders(token),
+  });
+}
+
+async function postRestore(
+  fixture: AppFixture,
+  token: string,
+  pageId: string,
+): Promise<ApiResponse> {
+  return fixture.app.inject({
+    method: "POST",
+    url: `/api/pages/${pageId}/restore`,
+    headers: authHeaders(token),
+  });
+}
+
+async function deletePageViaApi(
+  fixture: AppFixture,
+  token: string,
+  pageId: string,
+): Promise<ApiResponse> {
+  return fixture.app.inject({
+    method: "DELETE",
+    url: `/api/pages/${pageId}`,
+    headers: authHeaders(token),
+  });
+}
+
+async function getTrashList(fixture: AppFixture, token: string): Promise<ApiResponse> {
+  return fixture.app.inject({
+    method: "GET",
+    url: "/api/pages/trash",
+    headers: cookieHeader(token),
+  });
+}
+
+async function uploadFileForPage(
+  fixture: AppFixture,
+  token: string,
+  pageId: string | null,
+  options: { name: string; data: string },
+): Promise<{ id: string; pageId: string | null; name: string }> {
+  const params = new URLSearchParams();
+  params.set("name", options.name);
+  if (pageId !== null) {
+    params.set("pageId", pageId);
+  }
+  const response = await fixture.app.inject({
+    method: "POST",
+    url: `/api/files?${params.toString()}`,
+    headers: { ...authHeaders(token), "content-type": "text/plain" },
+    payload: options.data,
+  });
+  expect(response.statusCode).toBe(201);
+  const body = response.json() as { file: { id: string; pageId: string | null; name: string } };
+  return body.file;
+}
+
+async function getFileViaApi(
+  fixture: AppFixture,
+  token: string,
+  fileId: string,
+): Promise<ApiResponse> {
+  return fixture.app.inject({
+    method: "GET",
+    url: `/api/files/${fileId}`,
+    headers: cookieHeader(token),
+  });
 }
 
 function expectMetadataPreserved(page: PageResponse, original: PageResponse): void {
@@ -1492,4 +1568,501 @@ describe("page routes", () => {
     expectError(unauthorized, 401, "unauthorized", "Authentication required.");
     expectNoSecrets(unauthorized, secrets);
   }, 20_000);
+
+  it("trashes pages and active descendants via POST /api/pages/:pageId/trash with permissions, same-origin and errors", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const member = await createMember(fixture, owner.token);
+    const root = (await createPageViaApi(fixture, owner.token, { title: "Root" })).page;
+    const child = (
+      await createPageViaApi(fixture, owner.token, {
+        parentType: "page",
+        parentId: root.id,
+        title: "Child",
+      })
+    ).page;
+    const grandchild = (
+      await createPageViaApi(fixture, owner.token, {
+        parentType: "page",
+        parentId: child.id,
+        title: "Grandchild",
+      })
+    ).page;
+    expect(
+      (
+        await patchPageViaApi(fixture, owner.token, root.id, {
+          icon: "root-icon",
+          properties: { keep: true },
+        })
+      ).statusCode,
+    ).toBe(200);
+    const beforeRoot = parsePage(await getPage(fixture, owner.token, root.id));
+    const beforeDocs = await fixture.database.db
+      .select()
+      .from(documents)
+      .where(eq(documents.pageId, root.id));
+    const beforeBlocks = await fixture.database.db
+      .select()
+      .from(blocks)
+      .where(eq(blocks.pageId, root.id));
+
+    const anonymous = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${root.id}/trash`,
+      headers: originHeaders(),
+    });
+    expectError(anonymous, 401, "unauthorized", "Authentication required.");
+    expect((await selectPageRow(fixture, root.id))?.inTrash).toBe(false);
+
+    const crossOrigin = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${root.id}/trash`,
+      headers: { host: HOST, origin: "https://evil.example", ...cookieHeader(member.token) },
+    });
+    expectError(crossOrigin, 403, "restricted_resource", "Cross-origin request denied.");
+    expect((await selectPageRow(fixture, root.id))?.inTrash).toBe(false);
+
+    await delay();
+    const trashedResponse = await postTrash(fixture, member.token, root.id);
+    expect(trashedResponse.statusCode).toBe(200);
+    const trashed = parsePage(trashedResponse);
+    expect(Object.keys(trashed).sort()).toEqual(SORTED_PAGE_SUMMARY_KEYS);
+    expect(trashed.inTrash).toBe(true);
+    expect(typeof trashed.trashedAt).toBe("string");
+    expect(new Date(trashed.trashedAt as string).toISOString()).toBe(trashed.trashedAt);
+    expect(trashed.lastEditedBy).toBe(member.userId);
+    expect(trashed.title).toEqual(beforeRoot.title);
+    expect(trashed.icon).toBe("root-icon");
+    expect(trashed.properties).toEqual({ keep: true });
+    expectNoSecrets(trashedResponse, [OWNER_PASSWORD, MEMBER_PASSWORD, owner.token, member.token]);
+    expect(trashedResponse.body).not.toContain("storageKey");
+    expect(trashedResponse.body).not.toContain("storage_key");
+
+    for (const id of [root.id, child.id, grandchild.id]) {
+      const row = requireDefined(await selectPageRow(fixture, id), "trashed row");
+      expect(row.inTrash).toBe(true);
+      expect(row.trashedAt?.toISOString()).toBe(trashed.trashedAt);
+      expect(row.lastEditedBy).toBe(member.userId);
+    }
+    expect(
+      await fixture.database.db.select().from(documents).where(eq(documents.pageId, root.id)),
+    ).toEqual(beforeDocs);
+    expect(
+      await fixture.database.db.select().from(blocks).where(eq(blocks.pageId, root.id)),
+    ).toEqual(beforeBlocks);
+
+    const memberReadAfterTrash = await getPage(fixture, member.token, root.id);
+    expect(memberReadAfterTrash.statusCode).toBe(200);
+    expect(parsePage(memberReadAfterTrash).inTrash).toBe(true);
+    const memberPatchAfterTrash = await patchPageViaApi(fixture, member.token, root.id, {
+      title: "After trash",
+    });
+    expectError(
+      memberPatchAfterTrash,
+      403,
+      "restricted_resource",
+      "You do not have permission to perform this action.",
+    );
+    const memberRetrash = await postTrash(fixture, member.token, root.id);
+    expectError(
+      memberRetrash,
+      403,
+      "restricted_resource",
+      "You do not have permission to perform this action.",
+    );
+    const ownerRetrash = await postTrash(fixture, owner.token, root.id);
+    expectError(ownerRetrash, 400, "validation_error", "Page is already in trash.");
+
+    const other = await createOtherWorkspacePage(fixture);
+    for (const pageId of [newId(), "not-a-uuid", other.page.id]) {
+      const missing = await postTrash(fixture, owner.token, pageId);
+      expectError(missing, 404, "object_not_found", "Page not found.");
+      expect(missing.body).not.toContain(other.workspaceId);
+      expect(missing.body).not.toContain("Secret cross page");
+    }
+
+    const missingOriginPage = (await createPageViaApi(fixture, owner.token, { title: "No origin" }))
+      .page;
+    const missingOrigin = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${missingOriginPage.id}/trash`,
+      headers: { host: HOST, ...cookieHeader(member.token) },
+    });
+    expect(missingOrigin.statusCode).toBe(200);
+    expect(parsePage(missingOrigin).inTrash).toBe(true);
+  }, 30_000);
+
+  it("restores batches, ancestors and separate trash batches via POST /api/pages/:pageId/restore", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const member = await createMember(fixture, owner.token);
+    const parent = (await createPageViaApi(fixture, owner.token, { title: "Parent" })).page;
+    const child = (
+      await createPageViaApi(fixture, owner.token, {
+        parentType: "page",
+        parentId: parent.id,
+        title: "Child",
+      })
+    ).page;
+    const grandchild = (
+      await createPageViaApi(fixture, owner.token, {
+        parentType: "page",
+        parentId: child.id,
+        title: "Grandchild",
+      })
+    ).page;
+    const separate = (
+      await createPageViaApi(fixture, owner.token, {
+        parentType: "page",
+        parentId: child.id,
+        title: "Separate",
+      })
+    ).page;
+    const sibling = (
+      await createPageViaApi(fixture, owner.token, {
+        parentType: "page",
+        parentId: parent.id,
+        title: "Sibling",
+      })
+    ).page;
+
+    const memberActiveRestore = await postRestore(fixture, member.token, child.id);
+    expectError(
+      memberActiveRestore,
+      403,
+      "restricted_resource",
+      "You do not have permission to perform this action.",
+    );
+    const ownerActiveRestore = await postRestore(fixture, owner.token, child.id);
+    expectError(ownerActiveRestore, 400, "validation_error", "Page is not in trash.");
+
+    expect((await postTrash(fixture, owner.token, separate.id)).statusCode).toBe(200);
+    await delay();
+    expect((await postTrash(fixture, owner.token, child.id)).statusCode).toBe(200);
+    await delay();
+    expect((await postTrash(fixture, owner.token, parent.id)).statusCode).toBe(200);
+    const separateBefore = requireDefined(
+      await selectPageRow(fixture, separate.id),
+      "separate row",
+    );
+    const siblingBefore = requireDefined(await selectPageRow(fixture, sibling.id), "sibling row");
+
+    const anonymousRestore = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${child.id}/restore`,
+      headers: originHeaders(),
+    });
+    expectError(anonymousRestore, 401, "unauthorized", "Authentication required.");
+    const crossOriginRestore = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${child.id}/restore`,
+      headers: { host: HOST, origin: "https://evil.example", ...cookieHeader(member.token) },
+    });
+    expectError(crossOriginRestore, 403, "restricted_resource", "Cross-origin request denied.");
+    expect((await selectPageRow(fixture, child.id))?.inTrash).toBe(true);
+
+    await delay();
+    const restoreResponse = await postRestore(fixture, member.token, child.id);
+    expect(restoreResponse.statusCode).toBe(200);
+    const restored = parsePage(restoreResponse);
+    expect(Object.keys(restored).sort()).toEqual(SORTED_PAGE_SUMMARY_KEYS);
+    expect(restored.id).toBe(child.id);
+    expect(restored.inTrash).toBe(false);
+    expect(restored.trashedAt).toBeNull();
+    expect(restored.lastEditedBy).toBe(member.userId);
+    expectNoSecrets(restoreResponse, [OWNER_PASSWORD, MEMBER_PASSWORD, owner.token, member.token]);
+    for (const id of [child.id, grandchild.id, parent.id]) {
+      const row = requireDefined(await selectPageRow(fixture, id), "restored row");
+      expect(row.inTrash).toBe(false);
+      expect(row.trashedAt).toBeNull();
+      expect(row.lastEditedBy).toBe(member.userId);
+    }
+    const separateAfter = requireDefined(await selectPageRow(fixture, separate.id), "separate row");
+    expect(separateAfter.inTrash).toBe(true);
+    expect(separateAfter.trashedAt?.getTime()).toBe(separateBefore.trashedAt?.getTime());
+    const siblingAfter = requireDefined(await selectPageRow(fixture, sibling.id), "sibling row");
+    expect(siblingAfter.inTrash).toBe(true);
+    expect(siblingAfter.trashedAt?.getTime()).toBe(siblingBefore.trashedAt?.getTime());
+    expect(parsePage(await getPage(fixture, member.token, parent.id)).inTrash).toBe(false);
+    expect(parsePage(await getPage(fixture, member.token, child.id)).inTrash).toBe(false);
+
+    const other = await createOtherWorkspacePage(fixture);
+    for (const pageId of [newId(), "not-a-uuid", other.page.id]) {
+      const missing = await postRestore(fixture, owner.token, pageId);
+      expectError(missing, 404, "object_not_found", "Page not found.");
+      expect(missing.body).not.toContain(other.workspaceId);
+      expect(missing.body).not.toContain("Secret cross page");
+    }
+  }, 30_000);
+
+  it("permanently deletes trashed pages, descendants, files and blobs via DELETE /api/pages/:pageId", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const member = await createMember(fixture, owner.token);
+    const root = (await createPageViaApi(fixture, owner.token, { title: "Root" })).page;
+    const child = (
+      await createPageViaApi(fixture, owner.token, {
+        parentType: "page",
+        parentId: root.id,
+        title: "Child",
+      })
+    ).page;
+    const grandchild = (
+      await createPageViaApi(fixture, owner.token, {
+        parentType: "page",
+        parentId: child.id,
+        title: "Grandchild",
+      })
+    ).page;
+    const active = (await createPageViaApi(fixture, owner.token, { title: "Active" })).page;
+    const rootFile = await uploadFileForPage(fixture, owner.token, root.id, {
+      name: "root.txt",
+      data: "root",
+    });
+    const childFile = await uploadFileForPage(fixture, owner.token, grandchild.id, {
+      name: "child.txt",
+      data: "child",
+    });
+    const workspaceFile = await uploadFileForPage(fixture, owner.token, null, {
+      name: "workspace.txt",
+      data: "workspace",
+    });
+    const filesDir = join(fixture.config.dataDir, "files");
+    expect(await readdir(filesDir)).toHaveLength(3);
+
+    const ownerActiveDelete = await deletePageViaApi(fixture, owner.token, active.id);
+    expectError(
+      ownerActiveDelete,
+      400,
+      "validation_error",
+      "Only trashed pages can be permanently deleted.",
+    );
+    expect(await selectPageRow(fixture, active.id)).toBeDefined();
+
+    expect((await postTrash(fixture, owner.token, root.id)).statusCode).toBe(200);
+    const anonymousDelete = await fixture.app.inject({
+      method: "DELETE",
+      url: `/api/pages/${root.id}`,
+      headers: originHeaders(),
+    });
+    expectError(anonymousDelete, 401, "unauthorized", "Authentication required.");
+    const memberDelete = await deletePageViaApi(fixture, member.token, root.id);
+    expectError(
+      memberDelete,
+      403,
+      "restricted_resource",
+      "You do not have permission to perform this action.",
+    );
+    const crossOriginDelete = await fixture.app.inject({
+      method: "DELETE",
+      url: `/api/pages/${root.id}`,
+      headers: { host: HOST, origin: "https://evil.example", ...cookieHeader(owner.token) },
+    });
+    expectError(crossOriginDelete, 403, "restricted_resource", "Cross-origin request denied.");
+    expect(await selectPageRow(fixture, root.id)).toBeDefined();
+    expect(await selectPageRow(fixture, child.id)).toBeDefined();
+
+    const other = await createOtherWorkspacePage(fixture);
+    for (const pageId of [newId(), "not-a-uuid", other.page.id]) {
+      const missing = await deletePageViaApi(fixture, owner.token, pageId);
+      expectError(missing, 404, "object_not_found", "Page not found.");
+      expect(missing.body).not.toContain(other.workspaceId);
+      expect(missing.body).not.toContain("Secret cross page");
+    }
+
+    const deleteResponse = await deletePageViaApi(fixture, owner.token, root.id);
+    expect(deleteResponse.statusCode).toBe(200);
+    const body = deleteResponse.json() as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(["deletedFileIds", "deletedPageIds", "ok", "page"]);
+    expect(body.ok).toBe(true);
+    const deletedPage = body.page as PageResponse;
+    expect(Object.keys(deletedPage).sort()).toEqual(SORTED_PAGE_SUMMARY_KEYS);
+    expect(deletedPage.id).toBe(root.id);
+    expect(deletedPage.inTrash).toBe(true);
+    expect(body.deletedPageIds).toEqual([root.id, child.id, grandchild.id]);
+    const deletedFileIds = body.deletedFileIds as string[];
+    expect([...deletedFileIds].sort()).toEqual([rootFile.id, childFile.id].sort());
+    expectNoSecrets(deleteResponse, [OWNER_PASSWORD, MEMBER_PASSWORD, owner.token, member.token]);
+    expect(deleteResponse.body).not.toContain("storageKey");
+    expect(deleteResponse.body).not.toContain("storage_key");
+    expect(deleteResponse.body).not.toContain(fixture.config.dataDir);
+
+    for (const id of [root.id, child.id, grandchild.id]) {
+      expect(await selectPageRow(fixture, id)).toBeUndefined();
+    }
+    expect(
+      await fixture.database.db.select().from(documents).where(eq(documents.pageId, root.id)),
+    ).toEqual([]);
+    expect(
+      await fixture.database.db.select().from(blocks).where(eq(blocks.pageId, grandchild.id)),
+    ).toEqual([]);
+    expect(await fixture.database.db.select().from(files).where(eq(files.id, rootFile.id))).toEqual(
+      [],
+    );
+    expect(
+      await fixture.database.db.select().from(files).where(eq(files.id, childFile.id)),
+    ).toEqual([]);
+    expect(
+      await fixture.database.db.select().from(files).where(eq(files.id, workspaceFile.id)),
+    ).toHaveLength(1);
+    const workspaceFileGet = await getFileViaApi(fixture, owner.token, workspaceFile.id);
+    expect(workspaceFileGet.statusCode).toBe(200);
+    expect(workspaceFileGet.body).toBe("workspace");
+    const deletedFileGet = await getFileViaApi(fixture, owner.token, rootFile.id);
+    expectError(deletedFileGet, 404, "object_not_found", "File not found.");
+    expect(await readdir(filesDir)).toHaveLength(1);
+  }, 30_000);
+
+  it("lists trashed pages via static GET /api/pages/trash for owner and member only", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const member = await createMember(fixture, owner.token);
+    const emptyList = await getTrashList(fixture, owner.token);
+    expect(emptyList.statusCode).toBe(200);
+    expect(emptyList.json()).toEqual({ pages: [] });
+
+    const active = (await createPageViaApi(fixture, owner.token, { title: "Active" })).page;
+    const first = (await createPageViaApi(fixture, owner.token, { title: "First trashed" })).page;
+    const second = (await createPageViaApi(fixture, owner.token, { title: "Second trashed" })).page;
+    expect((await postTrash(fixture, member.token, first.id)).statusCode).toBe(200);
+    await delay();
+    expect((await postTrash(fixture, owner.token, second.id)).statusCode).toBe(200);
+    const other = await createOtherWorkspacePage(fixture);
+    await trashPage(fixture, other.page.id);
+
+    const ownerListResponse = await getTrashList(fixture, owner.token);
+    expect(ownerListResponse.statusCode).toBe(200);
+    const ownerBody = ownerListResponse.json() as Record<string, unknown>;
+    expect(Object.keys(ownerBody)).toEqual(["pages"]);
+    const ownerPages = ownerBody.pages as PageResponse[];
+    expect(ownerPages.map((page) => page.id)).toEqual([second.id, first.id]);
+    for (const page of ownerPages) {
+      expect(Object.keys(page).sort()).toEqual(SORTED_PAGE_SUMMARY_KEYS);
+      expect(page.inTrash).toBe(true);
+      expect(typeof page.trashedAt).toBe("string");
+    }
+    const memberListResponse = await getTrashList(fixture, member.token);
+    expect(memberListResponse.statusCode).toBe(200);
+    expect(memberListResponse.json()).toEqual(ownerListResponse.json());
+    expect(ownerPages.map((page) => page.id)).not.toContain(active.id);
+    expect(ownerPages.map((page) => page.id)).not.toContain(other.page.id);
+    expectNoSecrets(ownerListResponse, [
+      OWNER_PASSWORD,
+      MEMBER_PASSWORD,
+      owner.token,
+      member.token,
+    ]);
+    expect(ownerListResponse.body).not.toContain(other.workspaceId);
+    expect(ownerListResponse.body).not.toContain("Secret cross page");
+
+    const anonymous = await fixture.app.inject({ method: "GET", url: "/api/pages/trash" });
+    expectError(anonymous, 401, "unauthorized", "Authentication required.");
+
+    const crossOriginGet = await fixture.app.inject({
+      method: "GET",
+      url: "/api/pages/trash",
+      headers: {
+        host: HOST,
+        origin: "https://evil.example",
+        "sec-fetch-site": "cross-site",
+        ...cookieHeader(owner.token),
+      },
+    });
+    expect(crossOriginGet.statusCode).toBe(200);
+    expect(crossOriginGet.json()).toEqual(ownerListResponse.json());
+  }, 20_000);
+
+  it("publishes trash, restore and delete events only after successful requests", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const member = await createMember(fixture, owner.token);
+    const root = (await createPageViaApi(fixture, owner.token, { title: "Root" })).page;
+    const child = (
+      await createPageViaApi(fixture, owner.token, {
+        parentType: "page",
+        parentId: root.id,
+        title: "Child",
+      })
+    ).page;
+    const active = (await createPageViaApi(fixture, owner.token, { title: "Active" })).page;
+    const events: PageEvent[] = [];
+    const unsubscribe = fixture.app.metadataBroadcaster.subscribe(
+      owner.workspaceId,
+      { userId: owner.userId, workspaceId: owner.workspaceId, role: "owner" },
+      (event) => {
+        events.push(event);
+      },
+    );
+
+    const failureResponses = [
+      await postRestore(fixture, member.token, active.id),
+      await postRestore(fixture, owner.token, active.id),
+      await fixture.app.inject({
+        method: "POST",
+        url: `/api/pages/${active.id}/trash`,
+        headers: originHeaders(),
+      }),
+      await fixture.app.inject({
+        method: "POST",
+        url: `/api/pages/${active.id}/trash`,
+        headers: { host: HOST, origin: "https://evil.example", ...cookieHeader(owner.token) },
+      }),
+      await postTrash(fixture, owner.token, newId()),
+      await deletePageViaApi(fixture, member.token, active.id),
+      await deletePageViaApi(fixture, owner.token, active.id),
+      await fixture.app.inject({
+        method: "DELETE",
+        url: `/api/pages/${active.id}`,
+        headers: originHeaders(),
+      }),
+    ];
+    expect(failureResponses.map((response) => response.statusCode)).toEqual([
+      403, 400, 401, 403, 404, 403, 400, 401,
+    ]);
+    expect(events).toEqual([]);
+
+    const trashResponse = await postTrash(fixture, member.token, root.id);
+    expect(trashResponse.statusCode).toBe(200);
+    expect(events).toHaveLength(1);
+    const trashEvent = requireDefined(events[0], "trash event");
+    expect(trashEvent.type).toBe("page.trashed");
+    expect(Object.keys(trashEvent.page).sort()).toEqual(SORTED_PAGE_SUMMARY_KEYS);
+    expect(trashEvent.page.id).toBe(root.id);
+    expect(trashEvent.page.inTrash).toBe(true);
+    expect(trashEvent.page.lastEditedBy).toBe(member.userId);
+    const trashEventJson = JSON.stringify(trashEvent);
+    for (const secret of [owner.token, member.token, OWNER_PASSWORD, MEMBER_PASSWORD]) {
+      expect(trashEventJson).not.toContain(secret);
+    }
+    expect(trashEventJson).not.toContain("storageKey");
+    events.length = 0;
+
+    const restoreResponse = await postRestore(fixture, member.token, root.id);
+    expect(restoreResponse.statusCode).toBe(200);
+    expect(events).toHaveLength(1);
+    const restoreEvent = requireDefined(events[0], "restore event");
+    expect(restoreEvent.type).toBe("page.restored");
+    expect(restoreEvent.page.id).toBe(root.id);
+    expect(restoreEvent.page.inTrash).toBe(false);
+    events.length = 0;
+
+    const secondTrashResponse = await postTrash(fixture, owner.token, root.id);
+    expect(secondTrashResponse.statusCode).toBe(200);
+    expect(events).toHaveLength(1);
+    expect(requireDefined(events[0], "second trash event").type).toBe("page.trashed");
+    events.length = 0;
+
+    const deleteResponse = await deletePageViaApi(fixture, owner.token, root.id);
+    expect(deleteResponse.statusCode).toBe(200);
+    expect(events).toHaveLength(1);
+    const deleteEvent = requireDefined(events[0], "delete event");
+    expect(deleteEvent.type).toBe("page.deleted");
+    expect(Object.keys(deleteEvent.page).sort()).toEqual(SORTED_PAGE_SUMMARY_KEYS);
+    expect(deleteEvent.page.id).toBe(root.id);
+    expect(deleteEvent.page.inTrash).toBe(true);
+    const deleteBody = deleteResponse.json() as { deletedPageIds: string[] };
+    expect(deleteBody.deletedPageIds).toEqual([root.id, child.id]);
+    expect(await selectPageRow(fixture, child.id)).toBeUndefined();
+    unsubscribe();
+  }, 30_000);
 });

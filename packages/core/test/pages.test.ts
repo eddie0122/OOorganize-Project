@@ -4,8 +4,11 @@ import {
   type CreatePageInput,
   createMemberAccount,
   createPage,
+  deletePagePermanently,
+  type FileStorage,
   fractionalIndexBetween,
   getPageTree,
+  listTrash,
   type MovePageTarget,
   movePage,
   newId,
@@ -16,13 +19,15 @@ import {
   type PageUpdateInput,
   PageValidationError,
   readPage,
+  restorePage,
   setupOwner,
   titleFromPlainText,
   titlePlainText,
+  trashPage as trashPageService,
   updatePage,
 } from "@ooorganize/core";
 import type { Database } from "@ooorganize/db";
-import { blocks, documents, pages, workspaces } from "@ooorganize/db/schema";
+import { blocks, documents, files, pages, workspaces } from "@ooorganize/db/schema";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createTestDatabase, type TestDatabase } from "../../db/test/helpers.js";
@@ -112,6 +117,7 @@ describe("page services", () => {
   });
 
   beforeEach(async () => {
+    await db.delete(files);
     await db.delete(blocks);
     await db.delete(documents);
     await db.delete(pages);
@@ -163,6 +169,63 @@ describe("page services", () => {
 
   async function pageRows(): Promise<Array<typeof pages.$inferSelect>> {
     return db.select().from(pages).where(eq(pages.workspaceId, workspaceId));
+  }
+
+  async function pageRow(pageId: string): Promise<typeof pages.$inferSelect> {
+    const [row] = await db.select().from(pages).where(eq(pages.id, pageId));
+    if (row === undefined) {
+      throw new Error("expected page row to exist");
+    }
+    return row;
+  }
+
+  async function insertFileRow(
+    pageId: string | null,
+    overrides: Partial<typeof files.$inferInsert> = {},
+  ): Promise<typeof files.$inferSelect> {
+    const now = new Date();
+    const [row] = await db
+      .insert(files)
+      .values({
+        id: newId(),
+        workspaceId,
+        pageId,
+        createdBy: ownerUser.id,
+        name: "file.txt",
+        storageKey: newId(),
+        mimeType: "text/plain",
+        sizeBytes: 3,
+        checksum: "abc",
+        createdAt: now,
+        updatedAt: now,
+        ...overrides,
+      })
+      .returning();
+    if (row === undefined) {
+      throw new Error("raw file insert failed");
+    }
+    return row;
+  }
+
+  function fakeStorage(options: { failingKeys?: ReadonlySet<string> } = {}): {
+    storage: FileStorage;
+    deletedKeys: string[];
+  } {
+    const deletedKeys: string[] = [];
+    return {
+      deletedKeys,
+      storage: {
+        put: () => Promise.resolve(),
+        get: () => Promise.reject(new Error("get is not used")),
+        delete: (key: string) => {
+          if (options.failingKeys?.has(key) === true) {
+            return Promise.reject(new Error("storage delete failed"));
+          }
+          deletedKeys.push(key);
+          return Promise.resolve();
+        },
+      },
+    };
   }
 
   describe("createPage", () => {
@@ -817,6 +880,397 @@ describe("page services", () => {
       );
       const appended = await movePage(db, owner, moving.id, { parentType: "workspace" });
       expect(appended.position > "M").toBe(true);
+    });
+  });
+
+  describe("trashPage", () => {
+    it("trashes the page and active descendants with one batch timestamp while preserving content", async () => {
+      const root = await createPage(db, owner, { title: "Root" });
+      const child = await createPage(db, owner, { parentId: root.id, title: "Child" });
+      const grandchild = await createPage(db, owner, {
+        parentId: child.id,
+        title: "Grandchild",
+      });
+      const preTrashedDescendant = await createPage(db, owner, {
+        parentId: root.id,
+        title: "Pre-trashed",
+      });
+      await updatePage(db, owner, root.id, { icon: "icon", properties: { keep: true } });
+      const beforeRoot = await readPage(db, owner, root.id);
+      const beforeDocs = await db.select().from(documents);
+      const beforeBlocks = await db.select().from(blocks);
+
+      await delay();
+      const earlier = await trashPageService(db, owner, preTrashedDescendant.id);
+      const earlierTime = earlier.trashedAt!.getTime();
+      await delay();
+      const trashed = await trashPageService(db, member, root.id);
+      expect(trashed.id).toBe(root.id);
+      expect(trashed.inTrash).toBe(true);
+      expect(trashed.trashedAt).toBeInstanceOf(Date);
+      const batchTime = trashed.trashedAt!.getTime();
+      expect(batchTime).toBeGreaterThan(earlierTime);
+      expect(trashed.lastEditedBy).toBe(memberUser.id);
+      expect(trashed.lastEditedAt.getTime()).toBe(batchTime);
+      expect(trashed.title).toEqual(beforeRoot.title);
+      expect(trashed.icon).toBe("icon");
+      expect(trashed.properties).toEqual({ keep: true });
+
+      for (const id of [root.id, child.id, grandchild.id]) {
+        const row = await pageRow(id);
+        expect(row.inTrash).toBe(true);
+        expect(row.trashedAt?.getTime()).toBe(batchTime);
+        expect(row.lastEditedBy).toBe(memberUser.id);
+        expect(row.lastEditedAt.getTime()).toBe(batchTime);
+      }
+      const preRow = await pageRow(preTrashedDescendant.id);
+      expect(preRow.inTrash).toBe(true);
+      expect(preRow.trashedAt?.getTime()).toBe(earlierTime);
+      expect(await db.select().from(documents)).toEqual(beforeDocs);
+      expect(await db.select().from(blocks)).toEqual(beforeBlocks);
+    });
+
+    it("rejects invalid, missing, cross-workspace and already-trashed pages", async () => {
+      const page = await createPage(db, owner, { title: "Page" });
+      const otherPage = await insertRawPage({
+        workspaceId: otherWorkspaceId,
+        parentType: "workspace",
+      });
+
+      await expectForbidden(() => trashPageService(db, null, page.id));
+      await expectForbidden(() => trashPageService(db, null, "not-a-uuid"));
+      await expectNotFound(() => trashPageService(db, owner, newId()));
+      await expectNotFound(() => trashPageService(db, owner, "not-a-uuid"));
+      await expectNotFound(() => trashPageService(db, owner, 123 as unknown as string));
+      await expectNotFound(() => trashPageService(db, otherOwner, page.id));
+      expect((await pageRow(page.id)).inTrash).toBe(false);
+
+      const trashed = await trashPageService(db, member, page.id);
+      expect(trashed.inTrash).toBe(true);
+      await expectForbidden(() => trashPageService(db, member, page.id));
+      const ownerError = await captureError(() => trashPageService(db, owner, page.id));
+      expect(ownerError).toBeInstanceOf(PageValidationError);
+      expect((ownerError as Error).message).toBe("Page is already in trash.");
+      expect((await pageRow(page.id)).inTrash).toBe(true);
+      expect((await pageRow(otherPage.id)).inTrash).toBe(false);
+    });
+
+    it("walks cyclic and orphaned rows safely and ignores cross-workspace children", async () => {
+      const root = await insertRawPage({ parentType: "page", parentId: newId() });
+      const childA = await insertRawPage({ parentType: "page", parentId: root.id });
+      const cycleB = await insertRawPage({ parentType: "page", parentId: root.id });
+      await db.update(pages).set({ parentId: cycleB.id }).where(eq(pages.id, root.id));
+      const orphan = await insertRawPage({ parentType: "page", parentId: newId() });
+      const foreignChild = await insertRawPage({
+        workspaceId: otherWorkspaceId,
+        parentType: "page",
+        parentId: root.id,
+      });
+      const selfCycle = await insertRawPage({ parentType: "page", parentId: newId() });
+      await db.update(pages).set({ parentId: selfCycle.id }).where(eq(pages.id, selfCycle.id));
+
+      const trashed = await trashPageService(db, owner, root.id);
+      expect(trashed.inTrash).toBe(true);
+      const batchTime = trashed.trashedAt!.getTime();
+      for (const id of [root.id, childA.id, cycleB.id]) {
+        const row = await pageRow(id);
+        expect(row.inTrash).toBe(true);
+        expect(row.trashedAt?.getTime()).toBe(batchTime);
+      }
+      expect((await pageRow(orphan.id)).inTrash).toBe(false);
+      expect((await pageRow(foreignChild.id)).inTrash).toBe(false);
+      expect((await pageRow(selfCycle.id)).inTrash).toBe(false);
+    });
+  });
+
+  describe("restorePage", () => {
+    it("restores the page, same-batch descendants and trashed ancestors without other children", async () => {
+      const parent = await createPage(db, owner, { title: "Parent" });
+      const child = await createPage(db, owner, { parentId: parent.id, title: "Child" });
+      const grandchild = await createPage(db, owner, {
+        parentId: child.id,
+        title: "Grandchild",
+      });
+      const separateDescendant = await createPage(db, owner, {
+        parentId: child.id,
+        title: "Separate descendant",
+      });
+      const sibling = await createPage(db, owner, { parentId: parent.id, title: "Sibling" });
+      const beforeDocs = await db.select().from(documents);
+      const beforeBlocks = await db.select().from(blocks);
+
+      await trashPageService(db, owner, separateDescendant.id);
+      await delay();
+      await trashPageService(db, owner, child.id);
+      await delay();
+      await trashPageService(db, owner, parent.id);
+
+      const separateBefore = await pageRow(separateDescendant.id);
+      const siblingBefore = await pageRow(sibling.id);
+      await delay();
+      const restored = await restorePage(db, member, child.id);
+      expect(restored.id).toBe(child.id);
+      expect(restored.inTrash).toBe(false);
+      expect(restored.trashedAt).toBeNull();
+      expect(restored.lastEditedBy).toBe(memberUser.id);
+      expect(restored.lastEditedAt.getTime()).toBeGreaterThan(separateBefore.trashedAt!.getTime());
+
+      for (const id of [child.id, grandchild.id, parent.id]) {
+        const row = await pageRow(id);
+        expect(row.inTrash).toBe(false);
+        expect(row.trashedAt).toBeNull();
+        expect(row.lastEditedBy).toBe(memberUser.id);
+      }
+      const separateAfter = await pageRow(separateDescendant.id);
+      expect(separateAfter.inTrash).toBe(true);
+      expect(separateAfter.trashedAt?.getTime()).toBe(separateBefore.trashedAt!.getTime());
+      const siblingAfter = await pageRow(sibling.id);
+      expect(siblingAfter.inTrash).toBe(true);
+      expect(siblingAfter.trashedAt?.getTime()).toBe(siblingBefore.trashedAt!.getTime());
+      expect(await db.select().from(documents)).toEqual(beforeDocs);
+      expect(await db.select().from(blocks)).toEqual(beforeBlocks);
+    });
+
+    it("restores a null-trashedAt target only and handles missing, cyclic and foreign parents", async () => {
+      const nullRoot = await insertRawPage({ inTrash: true, trashedAt: null });
+      const nullChild = await insertRawPage({
+        parentType: "page",
+        parentId: nullRoot.id,
+        inTrash: true,
+        trashedAt: null,
+      });
+      const restoredNull = await restorePage(db, owner, nullRoot.id);
+      expect(restoredNull.inTrash).toBe(false);
+      expect(restoredNull.trashedAt).toBeNull();
+      expect((await pageRow(nullChild.id)).inTrash).toBe(true);
+
+      const missingParentChild = await insertRawPage({
+        parentType: "page",
+        parentId: newId(),
+        inTrash: true,
+        trashedAt: new Date(),
+      });
+      const restoredOrphan = await restorePage(db, owner, missingParentChild.id);
+      expect(restoredOrphan.inTrash).toBe(false);
+
+      const cycleA = await insertRawPage({
+        parentType: "page",
+        parentId: newId(),
+        inTrash: true,
+        trashedAt: new Date(),
+      });
+      const cycleB = await insertRawPage({
+        parentType: "page",
+        parentId: cycleA.id,
+        inTrash: true,
+        trashedAt: new Date(),
+      });
+      await db.update(pages).set({ parentId: cycleB.id }).where(eq(pages.id, cycleA.id));
+      const restoredCycle = await restorePage(db, owner, cycleA.id);
+      expect(restoredCycle.inTrash).toBe(false);
+      expect((await pageRow(cycleB.id)).inTrash).toBe(false);
+
+      const foreignParent = await insertRawPage({
+        workspaceId: otherWorkspaceId,
+        parentType: "workspace",
+        inTrash: true,
+        trashedAt: new Date(),
+      });
+      const foreignParentChild = await insertRawPage({
+        parentType: "page",
+        parentId: foreignParent.id,
+        inTrash: true,
+        trashedAt: new Date(),
+      });
+      const restoredForeign = await restorePage(db, owner, foreignParentChild.id);
+      expect(restoredForeign.inTrash).toBe(false);
+      expect((await pageRow(foreignParent.id)).inTrash).toBe(true);
+    });
+
+    it("enforces permissions and not-found errors for restore", async () => {
+      const active = await createPage(db, owner, { title: "Active" });
+      const otherPage = await insertRawPage({
+        workspaceId: otherWorkspaceId,
+        parentType: "workspace",
+        inTrash: true,
+        trashedAt: new Date(),
+      });
+
+      await expectForbidden(() => restorePage(db, null, active.id));
+      await expectForbidden(() => restorePage(db, null, "not-a-uuid"));
+      await expectNotFound(() => restorePage(db, owner, newId()));
+      await expectNotFound(() => restorePage(db, owner, "not-a-uuid"));
+      await expectNotFound(() => restorePage(db, owner, 123 as unknown as string));
+      await expectNotFound(() => restorePage(db, otherOwner, active.id));
+      await expectForbidden(() => restorePage(db, member, active.id));
+      const ownerError = await captureError(() => restorePage(db, owner, active.id));
+      expect(ownerError).toBeInstanceOf(PageValidationError);
+      expect((ownerError as Error).message).toBe("Page is not in trash.");
+      expect((await pageRow(active.id)).inTrash).toBe(false);
+
+      await trashPageService(db, owner, active.id);
+      const restored = await restorePage(db, member, active.id);
+      expect(restored.inTrash).toBe(false);
+      expect(restored.lastEditedBy).toBe(memberUser.id);
+      expect((await pageRow(otherPage.id)).inTrash).toBe(true);
+    });
+  });
+
+  describe("deletePagePermanently", () => {
+    it("deletes a trashed page with descendants, files and blobs deterministically", async () => {
+      const root = await createPage(db, owner, { title: "Root" });
+      const childA = await createPage(db, owner, { parentId: root.id, title: "Child A" });
+      const childB = await createPage(db, owner, { parentId: root.id, title: "Child B" });
+      const grandchild = await createPage(db, owner, {
+        parentId: childA.id,
+        title: "Grandchild",
+      });
+      const rootFile = await insertFileRow(root.id);
+      const childFile = await insertFileRow(grandchild.id);
+      const secondChildFile = await insertFileRow(childB.id);
+      const workspaceFile = await insertFileRow(null);
+      await trashPageService(db, owner, root.id);
+      await db
+        .update(pages)
+        .set({ inTrash: false, trashedAt: null })
+        .where(eq(pages.id, childB.id));
+
+      const { storage, deletedKeys } = fakeStorage();
+      const result = await deletePagePermanently(db, storage, owner, root.id);
+      expect(result.page.id).toBe(root.id);
+      expect(result.page.inTrash).toBe(true);
+      expect(result.deletedPageIds).toEqual([root.id, childA.id, childB.id, grandchild.id]);
+      const expectedFileIds = [rootFile.id, childFile.id, secondChildFile.id].sort();
+      expect(result.deletedFileIds).toEqual(expectedFileIds);
+      expect(deletedKeys.sort()).toEqual(
+        [rootFile.storageKey, childFile.storageKey, secondChildFile.storageKey].sort(),
+      );
+
+      for (const id of [root.id, childA.id, childB.id, grandchild.id]) {
+        expect(await db.select().from(pages).where(eq(pages.id, id))).toEqual([]);
+      }
+      expect(await db.select().from(documents).where(eq(documents.pageId, root.id))).toEqual([]);
+      expect(await db.select().from(blocks).where(eq(blocks.pageId, grandchild.id))).toEqual([]);
+      expect(await db.select().from(files).where(eq(files.id, rootFile.id))).toEqual([]);
+      expect(await db.select().from(files).where(eq(files.id, childFile.id))).toEqual([]);
+      expect(await db.select().from(files).where(eq(files.id, secondChildFile.id))).toEqual([]);
+      expect(await db.select().from(files).where(eq(files.id, workspaceFile.id))).toHaveLength(1);
+      expect(deletedKeys).not.toContain(workspaceFile.storageKey);
+    });
+
+    it("ignores storage failures and skips blob deletion when storage is undefined", async () => {
+      const first = await createPage(db, owner, { title: "First" });
+      const firstFile = await insertFileRow(first.id);
+      await trashPageService(db, owner, first.id);
+      const { storage, deletedKeys } = fakeStorage({
+        failingKeys: new Set([firstFile.storageKey]),
+      });
+      const result = await deletePagePermanently(db, storage, owner, first.id);
+      expect(result.deletedFileIds).toEqual([firstFile.id]);
+      expect(deletedKeys).toEqual([]);
+      expect(await db.select().from(pages).where(eq(pages.id, first.id))).toEqual([]);
+
+      const second = await createPage(db, owner, { title: "Second" });
+      const secondFile = await insertFileRow(second.id);
+      await trashPageService(db, owner, second.id);
+      const resultWithoutStorage = await deletePagePermanently(db, undefined, owner, second.id);
+      expect(resultWithoutStorage.deletedFileIds).toEqual([secondFile.id]);
+      expect(await db.select().from(files).where(eq(files.id, secondFile.id))).toEqual([]);
+    });
+
+    it("rejects active pages, non-owners, anonymous and missing or cross-workspace targets", async () => {
+      const active = await createPage(db, owner, { title: "Active" });
+      const trashed = await createPage(db, owner, { title: "Trashed" });
+      const trashedChild = await createPage(db, owner, {
+        parentId: trashed.id,
+        title: "Child",
+      });
+      const otherTrashed = await insertRawPage({
+        workspaceId: otherWorkspaceId,
+        parentType: "workspace",
+        inTrash: true,
+        trashedAt: new Date(),
+      });
+      await trashPageService(db, owner, trashed.id);
+      const { storage, deletedKeys } = fakeStorage();
+
+      await expectForbidden(() => deletePagePermanently(db, storage, null, active.id));
+      await expectForbidden(() => deletePagePermanently(db, storage, null, "not-a-uuid"));
+      await expectForbidden(() => deletePagePermanently(db, storage, member, trashed.id));
+      await expectForbidden(() => deletePagePermanently(db, storage, member, active.id));
+      const activeError = await captureError(() =>
+        deletePagePermanently(db, storage, owner, active.id),
+      );
+      expect(activeError).toBeInstanceOf(PageValidationError);
+      expect((activeError as Error).message).toBe("Only trashed pages can be permanently deleted.");
+      await expectNotFound(() => deletePagePermanently(db, storage, owner, newId()));
+      await expectNotFound(() => deletePagePermanently(db, storage, owner, "not-a-uuid"));
+      await expectNotFound(() =>
+        deletePagePermanently(db, storage, owner, 123 as unknown as string),
+      );
+      await expectNotFound(() => deletePagePermanently(db, storage, otherOwner, trashed.id));
+
+      expect((await pageRow(active.id)).id).toBe(active.id);
+      expect((await pageRow(trashed.id)).id).toBe(trashed.id);
+      expect((await pageRow(trashedChild.id)).id).toBe(trashedChild.id);
+      expect((await pageRow(otherTrashed.id)).inTrash).toBe(true);
+      expect(deletedKeys).toEqual([]);
+    });
+  });
+
+  describe("listTrash", () => {
+    it("lists only readable trashed workspace and page rows in deterministic order", async () => {
+      const older = new Date("2026-01-01T00:00:00.000Z");
+      const newer = new Date("2026-02-01T00:00:00.000Z");
+      const active = await insertRawPage();
+      const trashedRoot = await insertRawPage({
+        inTrash: true,
+        trashedAt: older,
+        position: "M",
+      });
+      const trashedNewer = await insertRawPage({
+        inTrash: true,
+        trashedAt: newer,
+        position: "M",
+      });
+      const trashedNoTime = await insertRawPage({
+        parentType: "page",
+        parentId: trashedRoot.id,
+        inTrash: true,
+        trashedAt: null,
+      });
+      const tieA = "00000000-0000-4000-8000-000000000021";
+      const tieB = "00000000-0000-4000-8000-000000000022";
+      await insertRawPage({ id: tieB, inTrash: true, trashedAt: older, position: "B" });
+      await insertRawPage({ id: tieA, inTrash: true, trashedAt: older, position: "A" });
+      await insertRawPage({
+        workspaceId: otherWorkspaceId,
+        parentType: "workspace",
+        inTrash: true,
+        trashedAt: newer,
+      });
+      await insertRawPage({
+        parentType: "block",
+        parentId: newId(),
+        inTrash: true,
+        trashedAt: newer,
+      });
+
+      const ownerList = await listTrash(db, owner);
+      const memberList = await listTrash(db, member);
+      expect(memberList).toEqual(ownerList);
+      expect(ownerList.map((page) => page.id)).toEqual([
+        trashedNewer.id,
+        tieA,
+        tieB,
+        trashedRoot.id,
+        trashedNoTime.id,
+      ]);
+      expect(ownerList.map((page) => page.inTrash)).toEqual([true, true, true, true, true]);
+      expect(ownerList[0]!.trashedAt?.getTime()).toBe(newer.getTime());
+      expect(ownerList[4]!.trashedAt).toBeNull();
+      expect(ownerList.map((page) => page.id)).not.toContain(active.id);
+      await expectForbidden(() => listTrash(db, null));
     });
   });
 

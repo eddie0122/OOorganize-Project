@@ -1,7 +1,10 @@
 import {
   type CreatePageInput,
   createPage,
+  deletePagePermanently,
+  type FileStorage,
   getPageTree,
+  listTrash,
   type MovePageTarget,
   movePage,
   PageForbiddenError,
@@ -10,6 +13,8 @@ import {
   type PageUpdateInput,
   PageValidationError,
   readPage,
+  restorePage,
+  trashPage,
   updatePage,
 } from "@ooorganize/core";
 import type { Database } from "@ooorganize/db";
@@ -148,12 +153,19 @@ export function registerPageRoutes(
   app: FastifyInstance,
   database: Database,
   broadcaster?: MetadataBroadcaster,
+  storage?: FileStorage,
 ): void {
   const events = broadcaster ?? new MetadataBroadcaster();
 
   app.get("/api/pages/tree", async (request) => {
     const { actor } = requireAuth(request);
     const pages = await withPageErrors(() => getPageTree(database, actor));
+    return { pages };
+  });
+
+  app.get("/api/pages/trash", async (request) => {
+    const { actor } = requireAuth(request);
+    const pages = await withPageErrors(() => listTrash(database, actor));
     return { pages };
   });
 
@@ -196,6 +208,49 @@ export function registerPageRoutes(
       const page = await withPageErrors(() => movePage(database, actor, pageId, target));
       events.publish(actor.workspaceId, { type: "page.moved", page });
       return { page };
+    },
+  );
+
+  app.post<{ Params: { pageId: string } }>(
+    "/api/pages/:pageId/trash",
+    { onRequest: sameOriginGuard },
+    async (request) => {
+      const { actor } = requireAuth(request);
+      const { pageId } = request.params;
+      const page = await withPageErrors(() => trashPage(database, actor, pageId));
+      events.publish(actor.workspaceId, { type: "page.trashed", page });
+      return { page };
+    },
+  );
+
+  app.post<{ Params: { pageId: string } }>(
+    "/api/pages/:pageId/restore",
+    { onRequest: sameOriginGuard },
+    async (request) => {
+      const { actor } = requireAuth(request);
+      const { pageId } = request.params;
+      const page = await withPageErrors(() => restorePage(database, actor, pageId));
+      events.publish(actor.workspaceId, { type: "page.restored", page });
+      return { page };
+    },
+  );
+
+  app.delete<{ Params: { pageId: string } }>(
+    "/api/pages/:pageId",
+    { onRequest: sameOriginGuard },
+    async (request) => {
+      const { actor } = requireAuth(request);
+      const { pageId } = request.params;
+      const result = await withPageErrors(() =>
+        deletePagePermanently(database, storage, actor, pageId),
+      );
+      events.publish(actor.workspaceId, { type: "page.deleted", page: result.page });
+      return {
+        ok: true,
+        page: result.page,
+        deletedPageIds: result.deletedPageIds,
+        deletedFileIds: result.deletedFileIds,
+      };
     },
   );
 }

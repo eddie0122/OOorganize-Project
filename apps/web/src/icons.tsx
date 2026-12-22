@@ -91,3 +91,21 @@ export function DragHandleIcon({ size }: IconProps = {}) {
     </svg>
   );
 }
+
+export function SearchIcon({ size }: IconProps = {}) {
+  return (
+    <svg {...iconProps(size)} aria-hidden="true">
+      <circle cx="7" cy="7" r="4" />
+      <path d="M10 10l3.5 3.5" />
+    </svg>
+  );
+}
+
+export function TrashIcon({ size }: IconProps = {}) {
+  return (
+    <svg {...iconProps(size)} aria-hidden="true">
+      <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.6 8.5h6.8l.6-8.5" />
+      <path d="M6.7 7v3.5M9.3 7v3.5" />
+    </svg>
+  );
+}

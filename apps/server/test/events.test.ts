@@ -250,6 +250,63 @@ describe("MetadataBroadcaster", () => {
     expect(broadcaster.subscriberCount()).toBe(0);
   });
 
+  it("relays trash, restore and delete events with page.read scoping and isolates failures", () => {
+    const eventTypes: readonly PageEventType[] = ["page.trashed", "page.restored", "page.deleted"];
+    expect(eventTypes).toHaveLength(3);
+
+    const broadcaster = new MetadataBroadcaster();
+    const workspaceId = "workspace-a";
+    const memberEvents: PageEvent[] = [];
+    const ownerEvents: PageEvent[] = [];
+    const healthyEvents: PageEvent[] = [];
+    let failingClosed = 0;
+    broadcaster.subscribe(workspaceId, makeUser({ workspaceId, role: "member" }), (event) =>
+      memberEvents.push(event),
+    );
+    broadcaster.subscribe(workspaceId, makeUser({ workspaceId, role: "owner" }), (event) =>
+      ownerEvents.push(event),
+    );
+    broadcaster.subscribe(
+      workspaceId,
+      makeUser({ workspaceId, role: "member" }),
+      () => {
+        throw new Error("send failed");
+      },
+      () => {
+        failingClosed += 1;
+      },
+    );
+    broadcaster.subscribe(workspaceId, makeUser({ workspaceId, role: "member" }), (event) =>
+      healthyEvents.push(event),
+    );
+    const crossEvents: PageEvent[] = [];
+    broadcaster.subscribe(
+      workspaceId,
+      makeUser({ workspaceId: "workspace-b", role: "member" }),
+      (event) => crossEvents.push(event),
+    );
+
+    const trashedPage = makePage(workspaceId, {
+      inTrash: true,
+      trashedAt: new Date("2026-12-23T01:00:00.000Z"),
+    });
+    const activePage = makePage(workspaceId);
+    const events: readonly PageEvent[] = [
+      makeEvent("page.trashed", trashedPage),
+      makeEvent("page.restored", activePage),
+      makeEvent("page.deleted", trashedPage),
+    ];
+    for (const event of events) {
+      broadcaster.publish(workspaceId, event);
+    }
+
+    expect(memberEvents).toEqual(events);
+    expect(ownerEvents).toEqual(events);
+    expect(healthyEvents).toEqual(events);
+    expect(crossEvents).toEqual([]);
+    expect(failingClosed).toBe(1);
+  });
+
   it("closes idempotently, notifies every subscriber and blocks later subscribe and publish", () => {
     const broadcaster = new MetadataBroadcaster();
     const workspaceA = "workspace-a";
@@ -932,6 +989,121 @@ describe("events route", () => {
       5000,
       "owner subscriber removal",
     );
+  }, 20_000);
+
+  it("relays trash, restore and delete events with sanitized summaries and none for failures", async () => {
+    const env = await startEnv();
+    const owner = await createOwner(env.baseURL);
+    const member = await createMember(env.baseURL, owner.token);
+    const sse = await openSse(env.baseURL, owner.token);
+    await expectReady(sse);
+
+    const createdResponse = await apiRequest(env.baseURL, "POST", "/api/pages", {
+      token: owner.token,
+      body: { title: "Trashable" },
+    });
+    expect(createdResponse.status).toBe(201);
+    const page = parsePageResponse(createdResponse);
+    const createdEvent = await sse.nextEvent();
+    expect(createdEvent.event).toBe("page.created");
+    expect(parseEvent(createdEvent)).toEqual({ type: "page.created", page });
+
+    const trashResponse = await apiRequest(env.baseURL, "POST", `/api/pages/${page.id}/trash`, {
+      token: member.token,
+    });
+    expect(trashResponse.status).toBe(200);
+    const trashedPage = parsePageResponse(trashResponse);
+    expect(Object.keys(trashedPage).sort()).toEqual(SORTED_PAGE_SUMMARY_KEYS);
+    expect(trashedPage.inTrash).toBe(true);
+    expect(trashedPage.trashedAt).not.toBeNull();
+    const trashEvent = await sse.nextEvent();
+    expect(trashEvent.event).toBe("page.trashed");
+    expect(parseEvent(trashEvent)).toEqual({ type: "page.trashed", page: trashedPage });
+    expectNoSecrets(trashEvent.data, [owner.token, member.token, owner.password, member.password]);
+    expect(trashEvent.data).not.toContain("storageKey");
+    expect(trashEvent.data).not.toContain("storage_key");
+
+    const restoreResponse = await apiRequest(env.baseURL, "POST", `/api/pages/${page.id}/restore`, {
+      token: member.token,
+    });
+    expect(restoreResponse.status).toBe(200);
+    const restoredPage = parsePageResponse(restoreResponse);
+    expect(restoredPage.inTrash).toBe(false);
+    expect(restoredPage.trashedAt).toBeNull();
+    const restoreEvent = await sse.nextEvent();
+    expect(restoreEvent.event).toBe("page.restored");
+    expect(parseEvent(restoreEvent)).toEqual({ type: "page.restored", page: restoredPage });
+    expectNoSecrets(restoreEvent.data, [owner.token, member.token, owner.password]);
+
+    const secondTrashResponse = await apiRequest(
+      env.baseURL,
+      "POST",
+      `/api/pages/${page.id}/trash`,
+      { token: owner.token },
+    );
+    expect(secondTrashResponse.status).toBe(200);
+    const secondTrashedPage = parsePageResponse(secondTrashResponse);
+    const secondTrashEvent = await sse.nextEvent();
+    expect(secondTrashEvent.event).toBe("page.trashed");
+    expect(parseEvent(secondTrashEvent)).toEqual({
+      type: "page.trashed",
+      page: secondTrashedPage,
+    });
+
+    const failures = [
+      await apiRequest(env.baseURL, "POST", `/api/pages/${page.id}/trash`, {
+        token: owner.token,
+      }),
+      await apiRequest(env.baseURL, "POST", `/api/pages/${page.id}/trash`, {
+        token: member.token,
+      }),
+      await apiRequest(env.baseURL, "POST", `/api/pages/${page.id}/trash`),
+      await apiRequest(env.baseURL, "POST", `/api/pages/${page.id}/trash`, {
+        token: owner.token,
+        origin: "https://evil.example",
+      }),
+      await apiRequest(env.baseURL, "POST", `/api/pages/${newId()}/trash`, {
+        token: owner.token,
+      }),
+      await apiRequest(env.baseURL, "DELETE", `/api/pages/${page.id}`, {
+        token: member.token,
+      }),
+      await apiRequest(env.baseURL, "DELETE", `/api/pages/${page.id}`),
+      await apiRequest(env.baseURL, "DELETE", `/api/pages/${page.id}`, {
+        token: owner.token,
+        origin: "https://evil.example",
+      }),
+      await apiRequest(env.baseURL, "DELETE", `/api/pages/${newId()}`, {
+        token: owner.token,
+      }),
+    ];
+    expect(failures.map((failure) => failure.status)).toEqual([
+      400, 403, 401, 403, 404, 403, 401, 403, 404,
+    ]);
+
+    const deleteResponse = await apiRequest(env.baseURL, "DELETE", `/api/pages/${page.id}`, {
+      token: owner.token,
+    });
+    expect(deleteResponse.status).toBe(200);
+    const deleteBody = deleteResponse.json as Record<string, unknown>;
+    expect(Object.keys(deleteBody).sort()).toEqual([
+      "deletedFileIds",
+      "deletedPageIds",
+      "ok",
+      "page",
+    ]);
+    expect(deleteBody.ok).toBe(true);
+    expect(deleteBody.deletedPageIds).toEqual([page.id]);
+    expect(deleteBody.deletedFileIds).toEqual([]);
+    const deletedPage = deleteBody.page as PageJson;
+    expect(Object.keys(deletedPage).sort()).toEqual(SORTED_PAGE_SUMMARY_KEYS);
+    expect(deletedPage.inTrash).toBe(true);
+    const deleteEvent = await sse.nextEvent();
+    expect(deleteEvent.event).toBe("page.deleted");
+    expect(parseEvent(deleteEvent)).toEqual({ type: "page.deleted", page: deletedPage });
+    expectNoSecrets(deleteEvent.data, [owner.token, member.token, owner.password]);
+    expect(deleteEvent.data).not.toContain("storageKey");
+    expect(deleteEvent.data).not.toContain("storage_key");
   }, 20_000);
 
   it("ends open SSE streams and resolves cleanup when the app closes", async () => {

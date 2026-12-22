@@ -114,4 +114,15 @@ describe("routing", () => {
     expect(screen.getByRole("complementary", { name: "Sidebar" })).toBeDefined();
     expect(screen.getByRole("main")).toBeDefined();
   });
+
+  it("shows the trash page at /trash", async () => {
+    stubAppFetch({
+      overrides: {
+        "GET /api/pages/trash": () => stubJsonResponse({ pages: [] }),
+      },
+    });
+    renderApp(["/trash"]);
+    expect(await screen.findByRole("heading", { name: "Trash", level: 1 })).toBeDefined();
+    expect(await screen.findByText("Trash is empty")).toBeDefined();
+  });
 });

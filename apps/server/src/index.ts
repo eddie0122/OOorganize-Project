@@ -39,3 +39,4 @@ export {
 } from "./events.js";
 export { registerFileRoutes } from "./files.js";
 export { registerPageRoutes } from "./pages.js";
+export { registerSearchRoutes } from "./search.js";

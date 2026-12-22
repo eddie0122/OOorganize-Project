@@ -9,6 +9,7 @@ import { AppLayout } from "./layout/AppLayout.js";
 import { HomePage } from "./pages/HomePage.js";
 import { NotFoundPage } from "./pages/NotFoundPage.js";
 import { PagePage } from "./pages/PagePage.js";
+import { TrashPage } from "./pages/TrashPage.js";
 
 const PrototypeEditorPage = lazy(() => import("./pages/PrototypeEditorPage.js"));
 const PrototypePage = lazy(() => import("./pages/PrototypePage.js"));
@@ -26,6 +27,7 @@ export function App() {
         <Route element={<AppLayout />}>
           <Route element={<RequireAuth />}>
             <Route index element={<HomePage />} />
+            <Route path="trash" element={<TrashPage />} />
             <Route path="p/:pageId" element={<PagePage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>

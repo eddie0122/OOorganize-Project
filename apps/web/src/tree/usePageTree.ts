@@ -16,7 +16,7 @@ import {
   type PageTreeNode,
   parsePageEvent,
 } from "../api/pages.js";
-import { applyPageSummary } from "./treeModel.js";
+import { applyPageSummary, findPageNode, removePageSubtree } from "./treeModel.js";
 
 export type PageTreeStatus = "loading" | "ready" | "error";
 
@@ -245,7 +245,8 @@ export function usePageTree(enabled: boolean): PageTreeController {
     };
   }, [enabled, refreshToken, abortBackground, applyPages, setStatusValue]);
 
-  // SSE subscription: valid metadata events schedule a coalesced refresh.
+  // SSE subscription: valid metadata events schedule a coalesced refresh or
+  // remove trashed/deleted pages locally without a full reload.
   useEffect(() => {
     if (!enabled) return;
     if (typeof EventSource !== "function") return;
@@ -257,7 +258,7 @@ export function usePageTree(enabled: boolean): PageTreeController {
     }
     let disposed = false;
     const onReady = () => {};
-    const pageListener = (eventType: PageEventType): ((event: Event) => void) => {
+    const refreshListener = (eventType: PageEventType): ((event: Event) => void) => {
       return (event: Event) => {
         if (disposed || !enabledRef.current || !mountedRef.current) return;
         const data = (event as MessageEvent).data;
@@ -266,11 +267,32 @@ export function usePageTree(enabled: boolean): PageTreeController {
         startBackground();
       };
     };
+    const removalListener = (eventType: PageEventType): ((event: Event) => void) => {
+      return (event: Event) => {
+        if (disposed || !enabledRef.current || !mountedRef.current) return;
+        const data = (event as MessageEvent).data;
+        const parsed = parsePageEvent(eventType, data);
+        if (parsed === null) return;
+        if (
+          statusRef.current !== "ready" ||
+          findPageNode(pagesRef.current, parsed.page.id) === null
+        ) {
+          startBackground();
+          return;
+        }
+        applyPages(removePageSubtree(pagesRef.current, parsed.page.id));
+        setStatusValue("ready");
+        setLoadError(null);
+      };
+    };
     const listeners: Array<readonly [string, (event: Event) => void]> = [
       ["ready", onReady],
-      ["page.created", pageListener("page.created")],
-      ["page.updated", pageListener("page.updated")],
-      ["page.moved", pageListener("page.moved")],
+      ["page.created", refreshListener("page.created")],
+      ["page.updated", refreshListener("page.updated")],
+      ["page.moved", refreshListener("page.moved")],
+      ["page.trashed", removalListener("page.trashed")],
+      ["page.restored", refreshListener("page.restored")],
+      ["page.deleted", removalListener("page.deleted")],
     ];
     for (const [type, listener] of listeners) {
       source.addEventListener(type, listener);
@@ -282,7 +304,7 @@ export function usePageTree(enabled: boolean): PageTreeController {
       }
       source.close();
     };
-  }, [enabled, startBackground]);
+  }, [enabled, startBackground, applyPages, setStatusValue]);
 
   const refresh = useCallback(() => {
     setRefreshToken((token) => token + 1);
