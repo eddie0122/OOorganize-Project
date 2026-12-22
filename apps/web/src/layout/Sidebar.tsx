@@ -1,6 +1,6 @@
 import { NavLink } from "react-router";
 import { useOptionalAuth } from "../auth/AuthProvider.js";
-import { HomeIcon } from "../icons.js";
+import { HomeIcon, TrashIcon } from "../icons.js";
 import { PageTreeSection } from "../tree/PageTree.js";
 import styles from "./Sidebar.module.css";
 
@@ -40,6 +40,18 @@ export function Sidebar({ mobile }: SidebarProps) {
       <section className={styles.section} aria-label="Pages">
         <PageTreeSection enabled={auth?.state.status === "signed-in"} />
       </section>
+      <nav className={styles.nav} aria-label="Trash">
+        <NavLink
+          to="/trash"
+          end
+          className={({ isActive }) =>
+            isActive ? `${styles.link} ${styles.activeLink}` : styles.link
+          }
+        >
+          <TrashIcon />
+          <span>Trash</span>
+        </NavLink>
+      </nav>
     </aside>
   );
 }

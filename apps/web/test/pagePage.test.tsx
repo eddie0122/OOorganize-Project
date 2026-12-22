@@ -178,6 +178,26 @@ describe("page shell loading and ready views", () => {
   });
 });
 
+describe("trashed page shell", () => {
+  it("shows the trash banner, disables the title and omits the editor", async () => {
+    stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () =>
+          pageResponse({
+            title: rich("In trash"),
+            inTrash: true,
+            trashedAt: "2026-12-22T12:00:00.000Z",
+          }),
+      },
+    });
+    renderPage();
+    expect(await screen.findByText("This page is in Trash")).toBeDefined();
+    const input = screen.getByRole("textbox", { name: "Page title" }) as HTMLInputElement;
+    expect(input.disabled).toBe(true);
+    expect(screen.queryByTestId("production-editor")).toBeNull();
+  });
+});
+
 describe("page title editing", () => {
   it("saves on blur with only the title and adopts the returned page", async () => {
     const stub = stubAppFetch({

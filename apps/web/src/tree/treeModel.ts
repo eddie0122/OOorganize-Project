@@ -187,6 +187,14 @@ function removeNode(nodes: readonly PageTreeNode[], id: string): RemovalResult {
   return { nodes: sortSiblings(next), removed, changed: true };
 }
 
+/**
+ * Immutably removes a page node and its whole subtree, keeping siblings sorted.
+ * An absent id returns a copy of the input; the input is never mutated.
+ */
+export function removePageSubtree(pages: readonly PageTreeNode[], pageId: string): PageTreeNode[] {
+  return removeNode(pages, pageId).nodes;
+}
+
 interface InsertResult {
   readonly nodes: PageTreeNode[];
   readonly applied: boolean;

@@ -82,6 +82,13 @@ describe("desktop sidebar", () => {
     expect(sidebarVisible()).toBe(true);
   });
 
+  it("shows a Trash link to /trash", async () => {
+    desktop();
+    await renderShell();
+    const trashLink = screen.getByRole("link", { name: "Trash" });
+    expect(trashLink.getAttribute("href")).toBe("/trash");
+  });
+
   it("the shortcut works through event.key when event.code differs", async () => {
     desktop();
     await renderShell();

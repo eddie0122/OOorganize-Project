@@ -39,6 +39,13 @@ export interface PageTreeNode extends PageSummary {
   readonly children: PageTreeNode[];
 }
 
+export interface DeletePageResult {
+  readonly ok: true;
+  readonly page: PageSummary;
+  readonly deletedPageIds: string[];
+  readonly deletedFileIds: string[];
+}
+
 export interface CreatePageInput {
   readonly parentType?: "workspace" | "page";
   readonly parentId?: string | null;
@@ -61,7 +68,13 @@ export interface MovePageTarget {
   readonly beforeId?: string;
 }
 
-export type PageEventType = "page.created" | "page.updated" | "page.moved";
+export type PageEventType =
+  | "page.created"
+  | "page.updated"
+  | "page.moved"
+  | "page.trashed"
+  | "page.restored"
+  | "page.deleted";
 
 export interface PageEvent {
   readonly type: PageEventType;
@@ -142,7 +155,8 @@ function parsePageTitle(value: unknown): PageTitle | null {
   return items;
 }
 
-function parsePageSummary(value: unknown): PageSummary | null {
+/** Validates one strict 15-field page summary from an API or SSE body. */
+export function parsePageSummary(value: unknown): PageSummary | null {
   if (!isRecord(value)) return null;
   const { id, workspaceId, parentType, parentId, position, title, icon, cover, properties } = value;
   if (typeof id !== "string" || typeof workspaceId !== "string") return null;
@@ -224,7 +238,7 @@ async function readJson(response: Response): Promise<JsonRead> {
 }
 
 interface RequestOptions {
-  readonly method?: "GET" | "POST" | "PATCH";
+  readonly method?: "GET" | "POST" | "PATCH" | "DELETE";
   readonly body?: unknown;
   readonly signal?: AbortSignal;
 }
@@ -390,6 +404,82 @@ export async function movePage(
   return page;
 }
 
+/** `GET /api/pages/trash` — the readable trashed pages for the signed-in workspace. */
+export async function listTrash(signal?: AbortSignal): Promise<PageSummary[]> {
+  const response = await sendRequest("/api/pages/trash", withSignal({ method: "GET" }, signal));
+  if (!response.ok) throw await httpErrorFromResponse(response);
+  const json = await readJson(response);
+  if (!json.ok || !isRecord(json.body) || !Array.isArray(json.body.pages)) {
+    throw invalidResponse(response.status);
+  }
+  const pages: PageSummary[] = [];
+  for (const entry of json.body.pages) {
+    const parsed = parsePageSummary(entry);
+    if (parsed === null) throw invalidResponse(response.status);
+    pages.push(parsed);
+  }
+  return pages;
+}
+
+/** `POST /api/pages/:pageId/trash` — moves a page and its active descendants to trash. */
+export async function trashPage(pageId: string, signal?: AbortSignal): Promise<PageSummary> {
+  const response = await sendRequest(
+    `/api/pages/${encodeURIComponent(pageId)}/trash`,
+    withSignal({ method: "POST", body: {} }, signal),
+  );
+  if (!response.ok) throw await httpErrorFromResponse(response);
+  const json = await readJson(response);
+  const page = json.ok ? pageFromBody(json.body) : null;
+  if (page === null) throw invalidResponse(response.status);
+  return page;
+}
+
+/** `POST /api/pages/:pageId/restore` — restores a trashed page and its ancestors. */
+export async function restorePage(pageId: string, signal?: AbortSignal): Promise<PageSummary> {
+  const response = await sendRequest(
+    `/api/pages/${encodeURIComponent(pageId)}/restore`,
+    withSignal({ method: "POST", body: {} }, signal),
+  );
+  if (!response.ok) throw await httpErrorFromResponse(response);
+  const json = await readJson(response);
+  const page = json.ok ? pageFromBody(json.body) : null;
+  if (page === null) throw invalidResponse(response.status);
+  return page;
+}
+
+function parseStringArray(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const strings: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") return null;
+    strings.push(entry);
+  }
+  return strings;
+}
+
+/** `DELETE /api/pages/:pageId` — owner-only permanent deletion of a trashed page. */
+export async function deletePagePermanently(
+  pageId: string,
+  signal?: AbortSignal,
+): Promise<DeletePageResult> {
+  const response = await sendRequest(
+    `/api/pages/${encodeURIComponent(pageId)}`,
+    withSignal({ method: "DELETE" }, signal),
+  );
+  if (!response.ok) throw await httpErrorFromResponse(response);
+  const json = await readJson(response);
+  if (!json.ok || !isRecord(json.body) || json.body.ok !== true) {
+    throw invalidResponse(response.status);
+  }
+  const page = parsePageSummary(json.body.page);
+  const deletedPageIds = parseStringArray(json.body.deletedPageIds);
+  const deletedFileIds = parseStringArray(json.body.deletedFileIds);
+  if (page === null || deletedPageIds === null || deletedFileIds === null) {
+    throw invalidResponse(response.status);
+  }
+  return { ok: true, page, deletedPageIds, deletedFileIds };
+}
+
 /** Defensively extracts plain text from a stored rich title; never throws. */
 export function pageTitleText(title: unknown): string {
   if (!Array.isArray(title)) return "";
@@ -405,7 +495,14 @@ export function pageTitleText(title: unknown): string {
   return result;
 }
 
-const PAGE_EVENT_TYPES: readonly PageEventType[] = ["page.created", "page.updated", "page.moved"];
+const PAGE_EVENT_TYPES: readonly PageEventType[] = [
+  "page.created",
+  "page.updated",
+  "page.moved",
+  "page.trashed",
+  "page.restored",
+  "page.deleted",
+];
 
 function isPageEventType(value: string): value is PageEventType {
   return (PAGE_EVENT_TYPES as readonly string[]).includes(value);
