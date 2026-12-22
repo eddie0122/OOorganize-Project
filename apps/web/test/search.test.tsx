@@ -282,7 +282,8 @@ describe("search dialog and shortcut", () => {
     stubAppFetch();
     renderApp(["/"]);
     const trigger = await screen.findByRole("button", { name: "Search" });
-    expect(trigger.getAttribute("aria-keyshortcuts")).toBe("Control+K Meta+K");
+    expect(trigger.getAttribute("aria-keyshortcuts")).toBe("Control+K Meta+K Control+P Meta+P");
+    expect(trigger.getAttribute("title")).toBe("Search (Ctrl+K or Ctrl+P)");
     expect(screen.queryByRole("dialog")).toBeNull();
 
     fireEvent.click(trigger);
@@ -315,6 +316,7 @@ describe("search dialog and shortcut", () => {
     stubAppFetch();
     renderApp(["/"]);
     await screen.findByRole("button", { name: "Search" });
+    await act(async () => {});
 
     const ctrlEvent = new KeyboardEvent("keydown", {
       key: "k",

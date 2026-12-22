@@ -5,6 +5,7 @@
 import {
   type DragEvent as ReactDragEvent,
   type ReactElement,
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -63,6 +64,7 @@ export function PageTreeSection({
   const draggedIdRef = useRef<string | null>(null);
   const [dropHint, setDropHint] = useState<DropHint | null>(null);
   const [dragError, setDragError] = useState<string | null>(null);
+  const creatingRootRef = useRef(false);
 
   function toggleCollapsed(id: string): void {
     setCollapsedIds((previous) => {
@@ -91,14 +93,33 @@ export function PageTreeSection({
     setDropHint(null);
   }
 
-  async function handleCreateRoot(): Promise<void> {
-    setDragError(null);
-    const input: CreatePageInput = { parentType: "workspace", title: "" };
-    const page = await controller.createPage(input);
-    if (page !== null) {
-      navigate(`/p/${encodeURIComponent(page.id)}`);
+  const handleCreateRoot = useCallback(async (): Promise<void> => {
+    if (creatingRootRef.current) return;
+    creatingRootRef.current = true;
+    try {
+      setDragError(null);
+      const input: CreatePageInput = { parentType: "workspace", title: "" };
+      const page = await controller.createPage(input);
+      if (page !== null) {
+        navigate(`/p/${encodeURIComponent(page.id)}`);
+      }
+    } finally {
+      creatingRootRef.current = false;
     }
-  }
+  }, [controller.createPage, navigate]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.isComposing || event.repeat || event.altKey) return;
+      if (!(event.ctrlKey || event.metaKey) || !event.shiftKey) return;
+      if (event.key.toLowerCase() !== "n" && event.code !== "KeyN") return;
+      event.preventDefault();
+      void handleCreateRoot();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [enabled, handleCreateRoot]);
 
   async function handleAddSubpage(node: PageTreeNode): Promise<void> {
     setDragError(null);
@@ -335,6 +356,8 @@ export function PageTreeSection({
             type="button"
             className={styles.newPageButton}
             disabled={controller.pending}
+            aria-keyshortcuts="Control+Shift+N Meta+Shift+N"
+            title="New page (Ctrl+Shift+N)"
             onClick={() => {
               void handleCreateRoot();
             }}

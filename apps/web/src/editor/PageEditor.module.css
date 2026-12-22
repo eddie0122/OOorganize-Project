@@ -150,6 +150,22 @@
   overflow-wrap: anywhere;
 }
 
+.editor :global(.oo-page-mention),
+.editor :global(.oo-date-mention) {
+  display: inline;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+  color: var(--color-accent);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.editor :global(.oo-date-mention) {
+  color: var(--color-text-muted);
+}
+
 @media (max-width: 767px) {
   .editor :global(.oo-callout) {
     padding: var(--space-2) var(--space-3);

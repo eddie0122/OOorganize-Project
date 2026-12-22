@@ -8,6 +8,106 @@ import type { editorSchema } from "@ooorganize/editor";
 
 type Editor = typeof editorSchema.BlockNoteEditor;
 
+/** A page summary offered in the `@` mention menu. */
+export interface MentionPage {
+  readonly id: string;
+  readonly title: string;
+}
+
+const DATE_MENTION_OPTIONS = [
+  { label: "Today", offset: 0, aliases: ["today", "오늘"] },
+  { label: "Tomorrow", offset: 1, aliases: ["tomorrow", "내일"] },
+  { label: "Yesterday", offset: -1, aliases: ["yesterday", "어제"] },
+] as const;
+
+function localIsoDate(now: Date, offsetDays: number): string {
+  const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offsetDays);
+  const year = String(date.getFullYear()).padStart(4, "0");
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function insertMention(
+  editor: Editor,
+  mention:
+    | {
+        readonly type: "dateMention";
+        readonly props: { readonly date: string; readonly label: string };
+      }
+    | {
+        readonly type: "pageMention";
+        readonly props: { readonly pageId: string; readonly title: string };
+      },
+): void {
+  editor.insertInlineContent([mention], { updateSelection: true });
+}
+
+function mentionPageEntries(pages: readonly MentionPage[]): MentionPage[] {
+  const entries: MentionPage[] = [];
+  for (const page of pages) {
+    if (typeof page !== "object" || page === null) continue;
+    const id = (page as { id?: unknown }).id;
+    if (typeof id !== "string" || id.trim().length === 0) continue;
+    const rawTitle = (page as { title?: unknown }).title;
+    const title = typeof rawTitle === "string" && rawTitle.length > 0 ? rawTitle : "Untitled";
+    entries.push({ id, title });
+  }
+  return entries;
+}
+
+/** Date and page mention items for the `@` menu; dates always come first. */
+export function getMentionMenuItems(
+  editor: Editor,
+  pages: readonly MentionPage[],
+  now: Date = new Date(),
+): DefaultReactSuggestionItem[] {
+  const dateItems: DefaultReactSuggestionItem[] = DATE_MENTION_OPTIONS.map(
+    ({ label, offset, aliases }) => {
+      const date = localIsoDate(now, offset);
+      return {
+        title: label,
+        subtext: date,
+        aliases: [...aliases, date],
+        group: "Dates",
+        onItemClick: () => {
+          insertMention(editor, { type: "dateMention", props: { date, label } });
+        },
+      };
+    },
+  );
+  const pageItems: DefaultReactSuggestionItem[] = mentionPageEntries(pages).map(
+    ({ id, title }) => ({
+      title,
+      subtext: "Page",
+      aliases: [title],
+      group: "Pages",
+      onItemClick: () => {
+        insertMention(editor, { type: "pageMention", props: { pageId: id, title } });
+      },
+    }),
+  );
+  return [...dateItems, ...pageItems];
+}
+
+/** The `@` mention menu controller; reads the latest pages through a ref. */
+export function EditorMentionMenu({
+  editor,
+  pagesRef,
+}: {
+  editor: Editor;
+  pagesRef: { readonly current: readonly MentionPage[] };
+}) {
+  return (
+    <SuggestionMenuController
+      triggerCharacter="@"
+      getItems={async (query) =>
+        filterSuggestionItems(getMentionMenuItems(editor, pagesRef.current, new Date()), query)
+      }
+    />
+  );
+}
+
 function ColumnIcon({ count }: { count: number }) {
   const width = 18;
   const gap = 2;

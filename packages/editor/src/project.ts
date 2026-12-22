@@ -44,6 +44,31 @@ function contentText(content: unknown): string {
     }
     return "";
   }
+  if (record.type === "pageMention") {
+    const props = record.props;
+    if (typeof props === "object" && props !== null) {
+      const title = (props as Record<string, unknown>).title;
+      if (typeof title === "string") {
+        return title;
+      }
+    }
+    return "";
+  }
+  if (record.type === "dateMention") {
+    const props = record.props;
+    if (typeof props === "object" && props !== null) {
+      const recordProps = props as Record<string, unknown>;
+      const label = recordProps.label;
+      if (typeof label === "string" && label.length > 0) {
+        return label;
+      }
+      const date = recordProps.date;
+      if (typeof date === "string") {
+        return date;
+      }
+    }
+    return "";
+  }
   if (Array.isArray(record.rows)) {
     return record.rows
       .map((row) => {

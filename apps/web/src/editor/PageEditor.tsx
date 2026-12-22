@@ -26,7 +26,7 @@ import {
   turnIntoBlock,
 } from "./editorParity.js";
 import styles from "./PageEditor.module.css";
-import { EditorSlashMenu } from "./slashMenu.js";
+import { EditorMentionMenu, EditorSlashMenu, type MentionPage } from "./slashMenu.js";
 
 type Editor = typeof editorSchema.BlockNoteEditor;
 type Theme = "light" | "dark";
@@ -52,6 +52,11 @@ export interface PageEditorProps {
    * omit it to keep BlockNote's default (no upload) behavior.
    */
   uploadFile?: (file: File) => Promise<string>;
+  /**
+   * Pages offered by the `@` mention menu. Read through a ref so prop changes
+   * never recreate the editor; omit it for dates-only mentions.
+   */
+  mentionPages?: readonly MentionPage[];
 }
 
 const DEFAULT_USER: PageEditorUser = { name: "Local user", color: "#3e6b8c" };
@@ -400,14 +405,19 @@ function TurnIntoControl({ editor }: { editor: Editor }) {
 }
 
 /** The BlockNote editor bound to one Y.Doc, following the app theme live. */
-export function PageEditor({ doc, provider, user, uploadFile }: PageEditorProps) {
+export function PageEditor({ doc, provider, user, uploadFile, mentionPages }: PageEditorProps) {
   const [theme, setTheme] = useState<Theme>(readTheme);
   const activeUser = user ?? DEFAULT_USER;
   const uploadFileRef = useRef(uploadFile);
+  const mentionPagesRef = useRef<readonly MentionPage[]>(mentionPages ?? []);
 
   useEffect(() => {
     uploadFileRef.current = uploadFile;
   }, [uploadFile]);
+
+  useEffect(() => {
+    mentionPagesRef.current = mentionPages ?? [];
+  }, [mentionPages]);
 
   const editor = useCreateBlockNote(
     {
@@ -523,6 +533,7 @@ export function PageEditor({ doc, provider, user, uploadFile }: PageEditorProps)
         linkToolbar={false}
       >
         <EditorSlashMenu editor={editor} />
+        <EditorMentionMenu editor={editor} pagesRef={mentionPagesRef} />
         <FormattingToolbarController formattingToolbar={ParityFormattingToolbar} />
         <LinkToolbarController linkToolbar={ParityLinkToolbar} />
       </BlockNoteView>

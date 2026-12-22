@@ -1,15 +1,18 @@
 // @vitest-environment happy-dom
 import { WebSocketStatus } from "@hocuspocus/provider";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthUser } from "../src/api/auth.js";
 import { FileApiError, type FileSummary } from "../src/api/files.js";
+import type { PageTreeNode } from "../src/api/pages.js";
 import {
   collabDocumentName,
   collabUrl,
   editorUserFromAuth,
+  flattenMentionPages,
   ProductionEditor,
 } from "../src/live/ProductionEditor.js";
+import { makePageSummary, type StubHandler, stubAppFetch, stubJsonResponse } from "./support.js";
 
 const hoisted = vi.hoisted(() => {
   type Listener = (payload?: unknown) => void;
@@ -78,6 +81,7 @@ const hoisted = vi.hoisted(() => {
     provider?: { awareness?: unknown };
     user: { name: string; color: string };
     uploadFile?: (file: File) => Promise<string>;
+    mentionPages?: Array<{ id: string; title: string }>;
   }
 
   const pageEditorProps: CapturedPageEditorProps[] = [];
@@ -97,6 +101,7 @@ vi.mock("../src/editor/PageEditor.js", () => ({
     provider?: { awareness?: unknown };
     user: { name: string; color: string };
     uploadFile?: (file: File) => Promise<string>;
+    mentionPages?: Array<{ id: string; title: string }>;
   }) => {
     hoisted.pageEditorProps.push(props);
     return (
@@ -161,6 +166,24 @@ async function catchError(promise: Promise<unknown>): Promise<unknown> {
 function renderEditor(pageId = PAGE_ID) {
   return render(<ProductionEditor pageId={pageId} user={USER} />);
 }
+
+const pendingTreeHandler: StubHandler = () => new Promise<Response>(() => {});
+
+function treeNode(id: string, title: string, overrides: Partial<PageTreeNode> = {}): PageTreeNode {
+  const { children, ...rest } = overrides;
+  return {
+    ...makePageSummary({
+      id,
+      title: title.length > 0 ? [{ type: "text", text: { content: title, link: null } }] : [],
+    }),
+    ...rest,
+    children: children ?? [],
+  };
+}
+
+beforeEach(() => {
+  stubAppFetch({ overrides: { "GET /api/pages/tree": pendingTreeHandler } });
+});
 
 function lastProvider() {
   const provider = hoisted.FakePageProvider.instances.at(-1);
@@ -506,5 +529,132 @@ describe("ProductionEditor helpers", () => {
     expect(hoisted.repairs[0]?.stop).toHaveBeenCalledTimes(1);
     expect(hoisted.FakePageProvider.instances).toHaveLength(0);
     expect(screen.getByRole("button", { name: "Retry" })).toBeDefined();
+  });
+});
+
+describe("ProductionEditor mention pages", () => {
+  function treeCalls(stub: ReturnType<typeof stubAppFetch>) {
+    return stub.calls.filter((call) => call.path === "/api/pages/tree");
+  }
+
+  it("flattens active nested pages with Untitled fallback and skips malformed entries", () => {
+    const cyclic = treeNode("cycle", "Cycle");
+    (cyclic.children as PageTreeNode[]).push(cyclic);
+    const nodes: PageTreeNode[] = [
+      treeNode("root-1", "Root One"),
+      treeNode("root-2", "", {
+        children: [
+          treeNode("child-1", "Child One", { children: [cyclic] }),
+          treeNode("dup", "Duplicate"),
+        ],
+      }),
+      treeNode("root-1", "Duplicate Root"),
+      treeNode("trashed", "Trashed", { inTrash: true }),
+      treeNode("dup", "Duplicate Again"),
+      null as unknown as PageTreeNode,
+    ];
+    expect(flattenMentionPages(nodes)).toEqual([
+      { id: "root-1", title: "Root One" },
+      { id: "root-2", title: "Untitled" },
+      { id: "child-1", title: "Child One" },
+      { id: "cycle", title: "Cycle" },
+      { id: "dup", title: "Duplicate" },
+    ]);
+  });
+
+  it("loads the tree without blocking the editor and passes mentionPages", async () => {
+    let resolveTree!: (value: Response) => void;
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/tree": () =>
+          new Promise<Response>((resolve) => {
+            resolveTree = resolve;
+          }),
+      },
+    });
+    renderEditor();
+    const provider = lastProvider();
+    act(() => {
+      provider.emit("synced", { state: true });
+    });
+    expect(screen.getByTestId("production-page-editor")).toBeDefined();
+    expect(lastEditorProps().mentionPages).toEqual([]);
+    await waitFor(() => expect(treeCalls(stub)).toHaveLength(1));
+
+    await act(async () => {
+      resolveTree(
+        stubJsonResponse({
+          pages: [
+            treeNode("root-1", "Root One", {
+              children: [treeNode("child-1", "Child One")],
+            }),
+            treeNode("root-2", ""),
+          ],
+        }),
+      );
+    });
+    await waitFor(() =>
+      expect(lastEditorProps().mentionPages).toEqual([
+        { id: "root-1", title: "Root One" },
+        { id: "child-1", title: "Child One" },
+        { id: "root-2", title: "Untitled" },
+      ]),
+    );
+  });
+
+  it("swallows tree failures without alerts or affecting the connection", async () => {
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/tree": () => {
+          throw new TypeError("raw secret socket detail");
+        },
+      },
+    });
+    renderEditor();
+    const provider = lastProvider();
+    act(() => {
+      provider.emit("synced", { state: true });
+    });
+    await waitFor(() => expect(treeCalls(stub)).toHaveLength(1));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe("Connected");
+    expect(lastEditorProps().mentionPages).toEqual([]);
+  });
+
+  it("aborts tree loads on page change, retry and unmount and refetches per attempt", async () => {
+    const signals: Array<AbortSignal | null | undefined> = [];
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/tree": (call) => {
+          signals.push(call.signal);
+          return new Promise<Response>(() => {});
+        },
+      },
+    });
+    const view = renderEditor("page-a");
+    await waitFor(() => expect(treeCalls(stub)).toHaveLength(1));
+    expect(signals[0]?.aborted).toBe(false);
+
+    view.rerender(<ProductionEditor pageId="page-b" user={USER} />);
+    await waitFor(() => expect(treeCalls(stub)).toHaveLength(2));
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+
+    const provider = lastProvider();
+    act(() => {
+      provider.emit("authenticationFailed");
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    });
+    await waitFor(() => expect(treeCalls(stub)).toHaveLength(3));
+    expect(signals[1]?.aborted).toBe(true);
+    expect(signals[2]?.aborted).toBe(false);
+
+    view.unmount();
+    expect(signals[2]?.aborted).toBe(true);
   });
 });
