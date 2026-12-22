@@ -6,6 +6,7 @@
 import { cleanup } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
 import type { SessionInfo } from "../src/api/auth.js";
+import type { PageSummary } from "../src/api/pages.js";
 
 /** The viewport query the app shell uses to decide overlay behaviour. */
 export const MOBILE_QUERY = "(max-width: 767px)";
@@ -90,6 +91,30 @@ export const TEST_OWNER_SESSION: SessionInfo = {
   workspace: { id: "workspace-test", name: "Test Workspace" },
   membership: { workspaceId: "workspace-test", role: "owner" },
 };
+
+const FIXTURE_ISO_DATE = "2026-12-23T00:00:00.000Z";
+
+/** Builds a valid 15-field page summary fixture with optional overrides. */
+export function makePageSummary(overrides: Partial<PageSummary> = {}): PageSummary {
+  return {
+    id: "page-test",
+    workspaceId: "workspace-test",
+    parentType: "workspace",
+    parentId: null,
+    position: "a0",
+    title: [],
+    icon: null,
+    cover: null,
+    properties: {},
+    inTrash: false,
+    trashedAt: null,
+    createdBy: "user-owner",
+    lastEditedBy: "user-owner",
+    createdAt: FIXTURE_ISO_DATE,
+    lastEditedAt: FIXTURE_ISO_DATE,
+    ...overrides,
+  };
+}
 
 /** One recorded `fetch` call made against {@link stubAppFetch}. */
 export interface StubCall {
@@ -211,6 +236,18 @@ export function stubAppFetch(options: StubAppFetchOptions = {}): StubAppFetch {
     }
     if (call.method === "GET" && call.path === "/api/pages/tree") {
       return stubJsonResponse({ pages: [] });
+    }
+    if (call.method === "GET" && call.path.startsWith("/api/pages/")) {
+      const segment = call.path.slice("/api/pages/".length);
+      if (segment.length > 0 && segment !== "tree" && !segment.includes("/")) {
+        let pageId = segment;
+        try {
+          pageId = decodeURIComponent(segment);
+        } catch {
+          pageId = segment;
+        }
+        return stubJsonResponse({ page: makePageSummary({ id: pageId }) });
+      }
     }
     if (call.method === "GET" && call.path === "/api/auth/status") {
       return stubJsonResponse({ setupRequired });
