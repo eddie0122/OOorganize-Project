@@ -2,7 +2,13 @@
  * The sidebar pages section: loading/error states, a nested expandable page
  * tree with create controls and drag-and-drop reorder/nesting/outdent.
  */
-import { type DragEvent as ReactDragEvent, type ReactElement, useRef, useState } from "react";
+import {
+  type DragEvent as ReactDragEvent,
+  type ReactElement,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { NavLink, useNavigate } from "react-router";
 import { type CreatePageInput, type PageTreeNode, pageTitleText } from "../api/pages.js";
 import { ChevronRightIcon, DragHandleIcon, PlusIcon } from "../icons.js";
@@ -15,7 +21,7 @@ import {
   isDescendant,
   resolveDropRequest,
 } from "./treeModel.js";
-import { usePageTree } from "./usePageTree.js";
+import { type PageTreeStatus, usePageTree } from "./usePageTree.js";
 
 interface DropHint {
   readonly targetId: string | null;
@@ -31,8 +37,26 @@ function rowLabel(node: PageTreeNode): string {
   return text.length > 0 ? text : "Untitled";
 }
 
-export function PageTreeSection({ enabled }: { readonly enabled: boolean }) {
+export interface PageTreeState {
+  readonly pages: readonly PageTreeNode[];
+  readonly status: PageTreeStatus;
+}
+
+export function PageTreeSection({
+  enabled,
+  onTreeStateChange,
+}: {
+  readonly enabled: boolean;
+  readonly onTreeStateChange?: (state: PageTreeState) => void;
+}) {
   const controller = usePageTree(enabled);
+
+  // Shares the single tree controller's state with sibling sidebar sections
+  // without adding another tree fetch or event subscription.
+  useEffect(() => {
+    onTreeStateChange?.({ pages: controller.pages, status: controller.status });
+  }, [controller.pages, controller.status, onTreeStateChange]);
+
   const navigate = useNavigate();
   const [collapsedIds, setCollapsedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [draggedId, setDraggedId] = useState<string | null>(null);

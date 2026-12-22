@@ -1,8 +1,10 @@
+import { useState } from "react";
 import { NavLink } from "react-router";
 import { useOptionalAuth } from "../auth/AuthProvider.js";
 import { HomeIcon, TrashIcon } from "../icons.js";
-import { PageTreeSection } from "../tree/PageTree.js";
+import { PageTreeSection, type PageTreeState } from "../tree/PageTree.js";
 import styles from "./Sidebar.module.css";
+import { SidebarCollections } from "./SidebarCollections.js";
 
 interface SidebarProps {
   /** True when the sidebar renders as an overlay above the content. */
@@ -12,8 +14,13 @@ interface SidebarProps {
 /** The navigation sidebar: app name, workspace name, Home link and the pages section. */
 export function Sidebar({ mobile }: SidebarProps) {
   const auth = useOptionalAuth();
+  const signedIn = auth?.state.status === "signed-in";
   const workspaceName =
     auth?.state.status === "signed-in" ? auth.state.session.workspace.name : null;
+  const [treeState, setTreeState] = useState<PageTreeState>({
+    pages: [],
+    status: "loading",
+  });
 
   return (
     <aside
@@ -37,8 +44,13 @@ export function Sidebar({ mobile }: SidebarProps) {
           <span>Home</span>
         </NavLink>
       </nav>
+      <SidebarCollections
+        enabled={signedIn}
+        treePages={treeState.pages}
+        treeStatus={treeState.status}
+      />
       <section className={styles.section} aria-label="Pages">
-        <PageTreeSection enabled={auth?.state.status === "signed-in"} />
+        <PageTreeSection enabled={signedIn} onTreeStateChange={setTreeState} />
       </section>
       <nav className={styles.nav} aria-label="Trash">
         <NavLink

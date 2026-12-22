@@ -237,6 +237,9 @@ export function stubAppFetch(options: StubAppFetchOptions = {}): StubAppFetch {
     if (call.method === "GET" && call.path === "/api/pages/tree") {
       return stubJsonResponse({ pages: [] });
     }
+    if (call.method === "GET" && call.path === "/api/pages/favorites") {
+      return stubJsonResponse({ pages: [] });
+    }
     if (call.method === "GET" && call.path === "/api/pages/trash") {
       return stubJsonResponse({ pages: [] });
     }
@@ -245,7 +248,13 @@ export function stubAppFetch(options: StubAppFetchOptions = {}): StubAppFetch {
     }
     if (call.method === "GET" && call.path.startsWith("/api/pages/")) {
       const segment = call.path.slice("/api/pages/".length);
-      if (segment.length > 0 && segment !== "tree" && !segment.includes("/")) {
+      if (
+        segment.length > 0 &&
+        segment !== "tree" &&
+        segment !== "favorites" &&
+        segment !== "trash" &&
+        !segment.includes("/")
+      ) {
         let pageId = segment;
         try {
           pageId = decodeURIComponent(segment);

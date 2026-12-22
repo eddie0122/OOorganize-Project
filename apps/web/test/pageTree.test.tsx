@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App.js";
@@ -139,6 +139,10 @@ function row(container: HTMLElement, id: string): HTMLElement {
     throw new Error(`Row ${id} was not rendered.`);
   }
   return element;
+}
+
+function pagesRegion(): HTMLElement {
+  return screen.getByRole("region", { name: "Pages" });
 }
 
 function rootDropZone(container: HTMLElement): HTMLElement {
@@ -705,15 +709,16 @@ describe("sidebar page tree UI", () => {
     ];
     stubAppFetch({ overrides: { "GET /api/pages/tree": () => stubJsonResponse({ pages }) } });
     renderApp(["/p/c1"]);
-    const rootOne = await screen.findByRole("link", { name: "Root One" });
+    const tree = within(pagesRegion());
+    const rootOne = await tree.findByRole("link", { name: "Root One" });
     expect(rootOne.getAttribute("href")).toBe("/p/r1");
-    const untitled = screen.getByRole("link", { name: "Untitled" });
+    const untitled = tree.getByRole("link", { name: "Untitled" });
     expect(untitled.getAttribute("href")).toBe("/p/r2");
-    const child = screen.getByRole("link", { name: "Child One" });
+    const child = tree.getByRole("link", { name: "Child One" });
     expect(child.getAttribute("href")).toBe("/p/c1");
     expect(child.getAttribute("aria-current")).toBe("page");
     expect(rootOne.getAttribute("aria-current")).toBeNull();
-    const icon = screen.getByText("📄");
+    const icon = tree.getByText("📄");
     expect(icon.getAttribute("aria-hidden")).toBe("true");
     expect(rootOne.contains(icon)).toBe(false);
     expect(screen.queryByText("[object Object]")).toBeNull();
@@ -787,9 +792,12 @@ describe("sidebar page tree UI", () => {
     expect(createCall?.credentials).toBe("same-origin");
     expect(createCall?.headers["content-type"]).toBe("application/json");
     expect(createCall?.headers.authorization).toBeUndefined();
-    expect(await screen.findByRole("link", { name: "Untitled" })).toBeDefined();
-    expect(treeCalls(stub)).toHaveLength(1);
-    expect(localStorage.length).toBe(0);
+    expect(await within(pagesRegion()).findByRole("link", { name: "Untitled" })).toBeDefined();
+    // One initial sidebar tree load plus the page shell's breadcrumb tree load.
+    await waitFor(() => expect(treeCalls(stub)).toHaveLength(2));
+    await waitFor(() =>
+      expect(JSON.parse(localStorage.getItem("oo.recent") ?? "null")).toContain("new-1"),
+    );
     expect(sessionStorage.length).toBe(0);
     expect(document.cookie).not.toContain("oo_session");
     view.unmount();
@@ -853,8 +861,9 @@ describe("sidebar page tree UI", () => {
     expect((titleField as HTMLInputElement).value).toBe("");
     const createCall = stub.calls.find((call) => call.path === "/api/pages");
     expect(createCall?.body).toEqual({ parentType: "page", parentId: "r1", title: "" });
-    expect(await screen.findByRole("link", { name: "Existing Child" })).toBeDefined();
-    expect(await screen.findByRole("link", { name: "Untitled" })).toBeDefined();
+    const tree = within(pagesRegion());
+    expect(await tree.findByRole("link", { name: "Existing Child" })).toBeDefined();
+    expect(await tree.findByRole("link", { name: "Untitled" })).toBeDefined();
     expect(
       screen.getByRole("button", { name: "Collapse Root One" }).getAttribute("aria-expanded"),
     ).toBe("true");
@@ -939,7 +948,8 @@ describe("creating pages during the initial load", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "New page" }));
     await screen.findByRole("textbox", { name: "Page title" });
-    await waitFor(() => expect(treeCalls(stub)).toHaveLength(2));
+    // Initial load, the coalesced sidebar reload and the breadcrumb tree load.
+    await waitFor(() => expect(treeCalls(stub)).toHaveLength(3));
     expect(screen.getByText("Loading pages…")).toBeDefined();
     expect(screen.queryByText("No pages yet")).toBeNull();
     expect(screen.queryByRole("link", { name: "Untitled" })).toBeNull();
@@ -961,8 +971,9 @@ describe("creating pages during the initial load", () => {
         }),
       );
     });
-    expect(await screen.findByRole("link", { name: "Untitled" })).toBeDefined();
-    expect(screen.getByRole("link", { name: "Root One" })).toBeDefined();
+    const tree = within(pagesRegion());
+    expect(await tree.findByRole("link", { name: "Untitled" })).toBeDefined();
+    expect(tree.getByRole("link", { name: "Root One" })).toBeDefined();
     expect(screen.queryByText("Loading pages…")).toBeNull();
     expect(screen.queryByRole("link", { name: "Stale Root" })).toBeNull();
   });

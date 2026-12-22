@@ -22,6 +22,13 @@
       "when": 1797968495141,
       "tag": "0002_lucky_reptil",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797973011076,
+      "tag": "0003_magenta_arachne",
+      "breakpoints": true
     }
   ]
 }

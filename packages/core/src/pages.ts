@@ -1,7 +1,7 @@
 import type { Database } from "@ooorganize/db";
-import { blocks, documents, files, pages } from "@ooorganize/db/schema";
+import { blocks, documents, files, pageFavorites, pages } from "@ooorganize/db/schema";
 import { createInitialPageContent, sanitizeText } from "@ooorganize/editor";
-import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { FileStorage } from "./files.js";
 import { fractionalIndexBetween } from "./fractionalIndex.js";
 import { newId, parseId } from "./ids.js";
@@ -73,6 +73,11 @@ export interface MovePageTarget {
   parentId?: string | null;
   afterId?: string;
   beforeId?: string;
+}
+
+export interface PageFavoriteState {
+  readonly pageId: string;
+  readonly favorite: boolean;
 }
 
 type PageRow = typeof pages.$inferSelect;
@@ -1257,4 +1262,91 @@ export async function listTrash(db: Database, actor: AuthUser | null): Promise<P
         }),
     )
     .map(toPageSummary);
+}
+
+/**
+ * Adds or removes the actor's favorite for an active or trashed page they can
+ * favorite, idempotently and without touching page metadata.
+ */
+export async function setFavorite(
+  db: Database,
+  actor: AuthUser | null,
+  pageIdInput: string,
+  favorite: boolean,
+): Promise<PageFavoriteState> {
+  const user = authorize(actor, "page.favorite", {
+    type: "page",
+    workspaceId: actor?.workspaceId ?? "",
+    inTrash: false,
+  });
+  if (typeof favorite !== "boolean") {
+    throw new PageValidationError("Favorite must be true or false.");
+  }
+  const pageId = typeof pageIdInput === "string" ? parseId(pageIdInput) : null;
+  if (pageId === null) {
+    throw new PageNotFoundError();
+  }
+
+  return db.transaction(async (tx) => {
+    const [row] = await tx.select().from(pages).where(eq(pages.id, pageId));
+    if (row === undefined || row.workspaceId !== user.workspaceId) {
+      throw new PageNotFoundError();
+    }
+    if (
+      !can(user, "page.favorite", {
+        type: "page",
+        workspaceId: row.workspaceId,
+        inTrash: row.inTrash,
+      })
+    ) {
+      throw new PageForbiddenError();
+    }
+
+    if (favorite === true) {
+      await tx
+        .insert(pageFavorites)
+        .values({ userId: user.userId, pageId, createdAt: new Date() })
+        .onConflictDoNothing()
+        .returning();
+    } else {
+      await tx
+        .delete(pageFavorites)
+        .where(and(eq(pageFavorites.userId, user.userId), eq(pageFavorites.pageId, pageId)));
+    }
+    return { pageId, favorite };
+  });
+}
+
+/**
+ * Lists the actor's active, readable same-workspace favorite pages newest
+ * favorite first, with an `id` tie-break, re-filtered through `can("page.read")`.
+ */
+export async function listFavorites(db: Database, actor: AuthUser | null): Promise<PageSummary[]> {
+  const user = authorize(actor, "workspace.read", {
+    type: "workspace",
+    workspaceId: actor?.workspaceId ?? "",
+  });
+
+  const rows = await db
+    .select({ page: pages })
+    .from(pages)
+    .innerJoin(pageFavorites, eq(pageFavorites.pageId, pages.id))
+    .where(
+      and(
+        eq(pageFavorites.userId, user.userId),
+        eq(pages.workspaceId, user.workspaceId),
+        eq(pages.inTrash, false),
+      ),
+    )
+    .orderBy(desc(pageFavorites.createdAt), asc(pages.id));
+
+  return rows
+    .filter((row) =>
+      can(user, "page.read", {
+        type: "page",
+        workspaceId: row.page.workspaceId,
+        inTrash: row.page.inTrash,
+      }),
+    )
+    .map((row) => toPageSummary(row.page));
 }

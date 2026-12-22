@@ -8,6 +8,7 @@ import {
   type FileStorage,
   fractionalIndexBetween,
   getPageTree,
+  listFavorites,
   listTrash,
   type MovePageTarget,
   movePage,
@@ -20,6 +21,7 @@ import {
   PageValidationError,
   readPage,
   restorePage,
+  setFavorite,
   setupOwner,
   titleFromPlainText,
   titlePlainText,
@@ -27,7 +29,7 @@ import {
   updatePage,
 } from "@ooorganize/core";
 import type { Database } from "@ooorganize/db";
-import { blocks, documents, files, pages, workspaces } from "@ooorganize/db/schema";
+import { blocks, documents, files, pageFavorites, pages, workspaces } from "@ooorganize/db/schema";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createTestDatabase, type TestDatabase } from "../../db/test/helpers.js";
@@ -117,6 +119,7 @@ describe("page services", () => {
   });
 
   beforeEach(async () => {
+    await db.delete(pageFavorites);
     await db.delete(files);
     await db.delete(blocks);
     await db.delete(documents);
@@ -1271,6 +1274,191 @@ describe("page services", () => {
       expect(ownerList[4]!.trashedAt).toBeNull();
       expect(ownerList.map((page) => page.id)).not.toContain(active.id);
       await expectForbidden(() => listTrash(db, null));
+    });
+  });
+
+  describe("favorites", () => {
+    async function favoriteRows(): Promise<Array<typeof pageFavorites.$inferSelect>> {
+      return db.select().from(pageFavorites);
+    }
+
+    it("inserts, repeats and deletes favorites idempotently per user", async () => {
+      const page = await createPage(db, owner, { title: "Fav" });
+
+      expect(await setFavorite(db, owner, page.id, true)).toEqual({
+        pageId: page.id,
+        favorite: true,
+      });
+      expect(await setFavorite(db, owner, page.id, true)).toEqual({
+        pageId: page.id,
+        favorite: true,
+      });
+      expect(await favoriteRows()).toHaveLength(1);
+
+      expect(await setFavorite(db, member, page.id, true)).toEqual({
+        pageId: page.id,
+        favorite: true,
+      });
+      const rows = await favoriteRows();
+      expect(rows).toHaveLength(2);
+      expect(rows.map((row) => row.userId).sort()).toEqual([ownerUser.id, memberUser.id].sort());
+
+      expect(await setFavorite(db, owner, page.id, false)).toEqual({
+        pageId: page.id,
+        favorite: false,
+      });
+      expect(await setFavorite(db, owner, page.id, false)).toEqual({
+        pageId: page.id,
+        favorite: false,
+      });
+      expect((await favoriteRows()).map((row) => row.userId)).toEqual([memberUser.id]);
+    });
+
+    it("does not mutate page metadata when toggling favorites", async () => {
+      const page = await createPage(db, owner, { title: "Stable" });
+      const before = await pageRow(page.id);
+      await delay();
+      await setFavorite(db, owner, page.id, true);
+      await setFavorite(db, owner, page.id, false);
+      const after = await pageRow(page.id);
+      expect(after.lastEditedAt.getTime()).toBe(before.lastEditedAt.getTime());
+      expect(after.lastEditedBy).toBe(before.lastEditedBy);
+      expect(titlePlainText(after.title)).toBe("Stable");
+    });
+
+    it("handles concurrent or repeated favorite inserts without throwing", async () => {
+      const page = await createPage(db, owner, { title: "Concurrent" });
+      await Promise.all([
+        setFavorite(db, owner, page.id, true),
+        setFavorite(db, owner, page.id, true),
+      ]);
+      expect(await favoriteRows()).toHaveLength(1);
+    });
+
+    it("lists the actor's active readable favorites newest first with id tie-break", async () => {
+      const older = new Date("2026-12-20T00:00:00.000Z");
+      const newer = new Date("2026-12-21T00:00:00.000Z");
+      const first = await createPage(db, owner, { title: "First" });
+      const second = await createPage(db, owner, { title: "Second" });
+      const trashed = await createPage(db, owner, { title: "Gone" });
+      const memberPage = await createPage(db, member, { title: "Member" });
+      await trashPage(trashed.id);
+      await db.insert(pageFavorites).values([
+        { userId: ownerUser.id, pageId: first.id, createdAt: older },
+        { userId: ownerUser.id, pageId: second.id, createdAt: newer },
+        { userId: ownerUser.id, pageId: trashed.id, createdAt: newer },
+        { userId: memberUser.id, pageId: memberPage.id, createdAt: newer },
+      ]);
+      // Cross-workspace favorite row for the same user must not leak.
+      const foreign = await insertRawPage({
+        workspaceId: otherWorkspaceId,
+        parentType: "workspace",
+      });
+      await db
+        .insert(pageFavorites)
+        .values({ userId: ownerUser.id, pageId: foreign.id, createdAt: newer });
+
+      const list = await listFavorites(db, owner);
+      expect(list.map((page) => page.id)).toEqual([second.id, first.id]);
+      expect(list[0]).toEqual(await readPage(db, owner, second.id));
+      expect(Object.keys(list[0]!).sort()).toEqual(
+        [
+          "id",
+          "workspaceId",
+          "parentType",
+          "parentId",
+          "position",
+          "title",
+          "icon",
+          "cover",
+          "properties",
+          "inTrash",
+          "trashedAt",
+          "createdBy",
+          "lastEditedBy",
+          "createdAt",
+          "lastEditedAt",
+        ].sort(),
+      );
+
+      // Deterministic id tie-break for equal createdAt values.
+      const tieA = "00000000-0000-4000-8000-000000000031";
+      const tieB = "00000000-0000-4000-8000-000000000032";
+      const tiePageA = await insertRawPage({ id: tieA });
+      const tiePageB = await insertRawPage({ id: tieB });
+      await db.insert(pageFavorites).values([
+        { userId: ownerUser.id, pageId: tiePageB.id, createdAt: older },
+        { userId: ownerUser.id, pageId: tiePageA.id, createdAt: older },
+      ]);
+      const tied = await listFavorites(db, owner);
+      const tiedIds = tied.map((page) => page.id);
+      expect(tiedIds.indexOf(tieA)).toBeLessThan(tiedIds.indexOf(tieB));
+      expect(tied.map((page) => page.id)).toContain(second.id);
+    });
+
+    it("hides trashed favorites and shows them again after restore", async () => {
+      const page = await createPage(db, owner, { title: "Restore me" });
+      await setFavorite(db, owner, page.id, true);
+      expect((await listFavorites(db, owner)).map((item) => item.id)).toContain(page.id);
+
+      await trashPageService(db, owner, page.id);
+      expect(await listFavorites(db, owner)).toEqual([]);
+
+      await restorePage(db, owner, page.id);
+      expect((await listFavorites(db, owner)).map((item) => item.id)).toEqual([page.id]);
+    });
+
+    it("enforces can() permissions and validation for setFavorite and listFavorites", async () => {
+      const active = await createPage(db, owner, { title: "Active" });
+      const memberPage = await createPage(db, member, { title: "Member active" });
+
+      await expectForbidden(() => setFavorite(db, null, active.id, true));
+      await expectForbidden(() => setFavorite(db, null, "not-a-uuid", true));
+      await expectForbidden(() => listFavorites(db, null));
+
+      expect(await setFavorite(db, member, memberPage.id, true)).toEqual({
+        pageId: memberPage.id,
+        favorite: true,
+      });
+      expect(await setFavorite(db, member, memberPage.id, false)).toEqual({
+        pageId: memberPage.id,
+        favorite: false,
+      });
+      await setFavorite(db, member, active.id, true);
+      expect((await listFavorites(db, member)).map((page) => page.id)).toEqual([active.id]);
+
+      // Member cannot favorite or unfavorite a trashed page.
+      const trashed = await createPage(db, owner, { title: "Trashed" });
+      await setFavorite(db, owner, trashed.id, true);
+      await trashPageService(db, owner, trashed.id);
+      await expectForbidden(() => setFavorite(db, member, trashed.id, true));
+      await expectForbidden(() => setFavorite(db, member, trashed.id, false));
+      expect(
+        (await db.select().from(pageFavorites).where(eq(pageFavorites.pageId, trashed.id))).map(
+          (row) => row.userId,
+        ),
+      ).toEqual([ownerUser.id]);
+
+      // Owner follows can() and may favorite a trashed page, but list hides it.
+      expect(await setFavorite(db, owner, trashed.id, true)).toEqual({
+        pageId: trashed.id,
+        favorite: true,
+      });
+      expect((await listFavorites(db, owner)).map((page) => page.id)).not.toContain(trashed.id);
+
+      await expectNotFound(() => setFavorite(db, owner, newId(), true));
+      await expectNotFound(() => setFavorite(db, owner, "not-a-uuid", true));
+      await expectNotFound(() => setFavorite(db, owner, null as unknown as string, true));
+
+      const foreign = await insertRawPage({
+        workspaceId: otherWorkspaceId,
+        parentType: "workspace",
+      });
+      const beforeRows = (await favoriteRows()).length;
+      await expectNotFound(() => setFavorite(db, owner, foreign.id, true));
+      expect((await favoriteRows()).length).toBe(beforeRows);
+
+      await expectValidation(() => setFavorite(db, owner, active.id, "yes" as unknown as boolean));
     });
   });
 

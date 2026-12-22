@@ -1,7 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fractionalIndexBetween, newId } from "@ooorganize/core";
-import { blocks, documents, files, pages, workspaces } from "@ooorganize/db/schema";
+import { blocks, documents, files, pageFavorites, pages, workspaces } from "@ooorganize/db/schema";
 import { type PageEvent, SESSION_COOKIE_NAME } from "@ooorganize/server";
 import { eq } from "drizzle-orm";
 import type { InjectOptions } from "fastify";
@@ -404,6 +404,35 @@ async function getTrashList(fixture: AppFixture, token: string): Promise<ApiResp
     url: "/api/pages/trash",
     headers: cookieHeader(token),
   });
+}
+
+async function getFavoritesList(fixture: AppFixture, token: string): Promise<ApiResponse> {
+  return fixture.app.inject({
+    method: "GET",
+    url: "/api/pages/favorites",
+    headers: cookieHeader(token),
+  });
+}
+
+async function postFavorite(
+  fixture: AppFixture,
+  token: string,
+  pageId: string,
+  payload: unknown,
+  headers: Record<string, string> = authHeaders(token),
+): Promise<ApiResponse> {
+  return fixture.app.inject({
+    method: "POST",
+    url: `/api/pages/${pageId}/favorite`,
+    headers,
+    ...(payload === undefined ? {} : { payload: payload as InjectPayload }),
+  });
+}
+
+async function favoriteRows(
+  fixture: AppFixture,
+): Promise<Array<typeof pageFavorites.$inferSelect>> {
+  return fixture.database.db.select().from(pageFavorites);
 }
 
 async function uploadFileForPage(
@@ -2064,5 +2093,321 @@ describe("page routes", () => {
     expect(deleteBody.deletedPageIds).toEqual([root.id, child.id]);
     expect(await selectPageRow(fixture, child.id)).toBeUndefined();
     unsubscribe();
+  }, 30_000);
+
+  it("requires authentication for GET favorites and POST favorite and writes nothing", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const page = (await createPageViaApi(fixture, owner.token, { title: "Fav" })).page;
+
+    const anonList = await fixture.app.inject({
+      method: "GET",
+      url: "/api/pages/favorites",
+      headers: {},
+    });
+    expectError(anonList, 401, "unauthorized", "Authentication required.");
+
+    const anonPost = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${page.id}/favorite`,
+      headers: originHeaders(),
+      payload: { favorite: true } as InjectPayload,
+    });
+    expectError(anonPost, 401, "unauthorized", "Authentication required.");
+
+    const anonBadBody = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${page.id}/favorite`,
+      headers: originHeaders(),
+      payload: { favorite: "yes" } as InjectPayload,
+    });
+    expectError(anonBadBody, 401, "unauthorized", "Authentication required.");
+
+    const crossOrigin = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${page.id}/favorite`,
+      headers: { host: HOST, origin: "https://evil.example" },
+      payload: { favorite: true } as InjectPayload,
+    });
+    expectError(crossOrigin, 403, "restricted_resource", "Cross-origin request denied.");
+
+    expect(await favoriteRows(fixture)).toEqual([]);
+  }, 30_000);
+
+  it("favorites idempotently, lists newest first with canonical summaries and publishes no SSE event", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const first = (await createPageViaApi(fixture, owner.token, { title: "First" })).page;
+    const second = (await createPageViaApi(fixture, owner.token, { title: "Second" })).page;
+
+    const events: PageEvent[] = [];
+    const unsubscribe = fixture.app.metadataBroadcaster.subscribe(
+      owner.workspaceId,
+      { userId: owner.userId, workspaceId: owner.workspaceId, role: "owner" },
+      (event) => {
+        events.push(event);
+      },
+    );
+
+    const initial = await getFavoritesList(fixture, owner.token);
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json()).toEqual({ pages: [] });
+
+    const firstFavorite = await postFavorite(fixture, owner.token, first.id, { favorite: true });
+    expect(firstFavorite.statusCode).toBe(200);
+    expect(firstFavorite.json()).toEqual({ pageId: first.id, favorite: true });
+    expectNoSecrets(firstFavorite, [owner.token, OWNER_PASSWORD]);
+
+    const repeated = await postFavorite(fixture, owner.token, first.id, { favorite: true });
+    expect(repeated.statusCode).toBe(200);
+    expect(repeated.json()).toEqual({ pageId: first.id, favorite: true });
+    expect(await favoriteRows(fixture)).toHaveLength(1);
+
+    await delay();
+    const secondFavorite = await postFavorite(fixture, owner.token, second.id, {
+      favorite: true,
+    });
+    expect(secondFavorite.statusCode).toBe(200);
+    expect(secondFavorite.json()).toEqual({ pageId: second.id, favorite: true });
+    expect(await favoriteRows(fixture)).toHaveLength(2);
+
+    const listed = await getFavoritesList(fixture, owner.token);
+    expect(listed.statusCode).toBe(200);
+    const body = listed.json() as { pages: PageResponse[] };
+    expect(Object.keys(body)).toEqual(["pages"]);
+    expect(body.pages.map((item) => item.id)).toEqual([second.id, first.id]);
+    for (const item of body.pages) {
+      expect(Object.keys(item).sort()).toEqual(SORTED_PAGE_SUMMARY_KEYS);
+    }
+    expectNoSecrets(listed, [owner.token, OWNER_PASSWORD, "storageKey", "page_favorites"]);
+
+    const removed = await postFavorite(fixture, owner.token, first.id, { favorite: false });
+    expect(removed.statusCode).toBe(200);
+    expect(removed.json()).toEqual({ pageId: first.id, favorite: false });
+    expect((await favoriteRows(fixture)).map((row) => row.pageId)).toEqual([second.id]);
+
+    const removedAgain = await postFavorite(fixture, owner.token, first.id, { favorite: false });
+    expect(removedAgain.statusCode).toBe(200);
+    expect(removedAgain.json()).toEqual({ pageId: first.id, favorite: false });
+
+    const removeLast = await postFavorite(fixture, owner.token, second.id, { favorite: false });
+    expect(removeLast.statusCode).toBe(200);
+    expect((await getFavoritesList(fixture, owner.token)).json()).toEqual({ pages: [] });
+
+    expect(events).toEqual([]);
+    unsubscribe();
+  }, 30_000);
+
+  it("isolates favorites per user and lets members favorite active pages", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const member = await createMember(fixture, owner.token);
+    const ownerPage = (await createPageViaApi(fixture, owner.token, { title: "Owner page" })).page;
+    const memberPage = (await createPageViaApi(fixture, member.token, { title: "Member page" }))
+      .page;
+
+    expect(
+      (await postFavorite(fixture, owner.token, ownerPage.id, { favorite: true })).statusCode,
+    ).toBe(200);
+    const memberFavorite = await postFavorite(fixture, member.token, memberPage.id, {
+      favorite: true,
+    });
+    expect(memberFavorite.statusCode).toBe(200);
+    expect(memberFavorite.json()).toEqual({ pageId: memberPage.id, favorite: true });
+
+    const ownerList = await getFavoritesList(fixture, owner.token);
+    expect((ownerList.json() as { pages: PageResponse[] }).pages.map((item) => item.id)).toEqual([
+      ownerPage.id,
+    ]);
+    const memberList = await getFavoritesList(fixture, member.token);
+    expect((memberList.json() as { pages: PageResponse[] }).pages.map((item) => item.id)).toEqual([
+      memberPage.id,
+    ]);
+
+    const memberUnfavorite = await postFavorite(fixture, member.token, memberPage.id, {
+      favorite: false,
+    });
+    expect(memberUnfavorite.statusCode).toBe(200);
+    expect(memberUnfavorite.json()).toEqual({ pageId: memberPage.id, favorite: false });
+    expect((await getFavoritesList(fixture, member.token)).json()).toEqual({ pages: [] });
+    expect((await favoriteRows(fixture)).map((row) => row.userId)).toEqual([owner.userId]);
+  }, 30_000);
+
+  it("hides trashed favorites, restores them and enforces trash permissions per role", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const member = await createMember(fixture, owner.token);
+    const active = (await createPageViaApi(fixture, owner.token, { title: "Active" })).page;
+    const trashed = (await createPageViaApi(fixture, owner.token, { title: "Trashed" })).page;
+
+    expect(
+      (await postFavorite(fixture, owner.token, active.id, { favorite: true })).statusCode,
+    ).toBe(200);
+    expect(
+      (await postFavorite(fixture, member.token, active.id, { favorite: true })).statusCode,
+    ).toBe(200);
+
+    const trashResponse = await postTrash(fixture, owner.token, active.id);
+    expect(trashResponse.statusCode).toBe(200);
+    for (const token of [owner.token, member.token]) {
+      expect((await getFavoritesList(fixture, token)).json()).toEqual({ pages: [] });
+    }
+
+    const restoreResponse = await postRestore(fixture, owner.token, active.id);
+    expect(restoreResponse.statusCode).toBe(200);
+    for (const token of [owner.token, member.token]) {
+      const listed = await getFavoritesList(fixture, token);
+      expect((listed.json() as { pages: PageResponse[] }).pages.map((item) => item.id)).toEqual([
+        active.id,
+      ]);
+    }
+
+    await postTrash(fixture, owner.token, trashed.id);
+    const rowsBefore = (await favoriteRows(fixture)).length;
+    const memberFavoriteTrashed = await postFavorite(fixture, member.token, trashed.id, {
+      favorite: true,
+    });
+    expectError(
+      memberFavoriteTrashed,
+      403,
+      "restricted_resource",
+      "You do not have permission to perform this action.",
+    );
+    const memberUnfavoriteTrashed = await postFavorite(fixture, member.token, trashed.id, {
+      favorite: false,
+    });
+    expectError(
+      memberUnfavoriteTrashed,
+      403,
+      "restricted_resource",
+      "You do not have permission to perform this action.",
+    );
+    expect(await favoriteRows(fixture)).toHaveLength(rowsBefore);
+
+    const ownerFavoriteTrashed = await postFavorite(fixture, owner.token, trashed.id, {
+      favorite: true,
+    });
+    expect(ownerFavoriteTrashed.statusCode).toBe(200);
+    expect(ownerFavoriteTrashed.json()).toEqual({ pageId: trashed.id, favorite: true });
+    const ownerList = await getFavoritesList(fixture, owner.token);
+    expect(
+      (ownerList.json() as { pages: PageResponse[] }).pages.map((item) => item.id),
+    ).not.toContain(trashed.id);
+
+    const memberUnfavoriteOwnerTrashed = await postFavorite(fixture, member.token, trashed.id, {
+      favorite: false,
+    });
+    expectError(
+      memberUnfavoriteOwnerTrashed,
+      403,
+      "restricted_resource",
+      "You do not have permission to perform this action.",
+    );
+    expect(
+      (await favoriteRows(fixture)).some(
+        (row) => row.userId === owner.userId && row.pageId === trashed.id,
+      ),
+    ).toBe(true);
+  }, 30_000);
+
+  it("validates favorite bodies, enforces origin and maps not-found and cross-workspace errors", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const page = (await createPageViaApi(fixture, owner.token, { title: "Favorite target" })).page;
+    const beforeRows = await favoriteRows(fixture);
+
+    const missingBody = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${page.id}/favorite`,
+      headers: authHeaders(owner.token),
+    });
+    expectError(missingBody, 400, "validation_error", "Invalid request body.");
+
+    const badPayloads: unknown[] = [
+      "[]",
+      '"text"',
+      "42",
+      "true",
+      "null",
+      JSON.stringify({ favorite: "yes" }),
+      JSON.stringify({ favorite: true, extra: 1 }),
+      JSON.stringify({}),
+      JSON.stringify({ favorite: null }),
+    ];
+    for (const payload of badPayloads) {
+      const response = await fixture.app.inject({
+        method: "POST",
+        url: `/api/pages/${page.id}/favorite`,
+        headers: { ...authHeaders(owner.token), "content-type": "application/json" },
+        payload: payload as string,
+      });
+      expectError(response, 400, "validation_error", "Invalid request body.");
+    }
+
+    const malformed = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${page.id}/favorite`,
+      headers: { ...authHeaders(owner.token), "content-type": "application/json" },
+      payload: '{"favorite":',
+    });
+    expectError(malformed, 400, "invalid_json", "The request body is not valid JSON.");
+    expect(malformed.body).not.toContain("SyntaxError");
+    expect(malformed.body).not.toContain("Unexpected");
+    expect(malformed.body).not.toContain("stack");
+
+    for (const headers of [
+      { host: HOST, origin: "https://evil.example" },
+      { host: HOST, origin: "http://localhost:9999" },
+      { host: HOST, origin: "null" },
+      { host: HOST, origin: "not a url" },
+    ]) {
+      const response = await postFavorite(
+        fixture,
+        owner.token,
+        page.id,
+        { favorite: true },
+        { ...headers, ...cookieHeader(owner.token) },
+      );
+      expectError(response, 403, "restricted_resource", "Cross-origin request denied.");
+    }
+
+    const matchingOrigin = await postFavorite(
+      fixture,
+      owner.token,
+      page.id,
+      { favorite: true },
+      { ...authHeaders(owner.token), "sec-fetch-site": "same-origin" },
+    );
+    expect(matchingOrigin.statusCode).toBe(200);
+    expect(matchingOrigin.json()).toEqual({ pageId: page.id, favorite: true });
+    await postFavorite(fixture, owner.token, page.id, { favorite: false });
+
+    const crossOriginGet = await fixture.app.inject({
+      method: "GET",
+      url: "/api/pages/favorites",
+      headers: {
+        host: HOST,
+        origin: "https://evil.example",
+        "sec-fetch-site": "cross-site",
+        ...cookieHeader(owner.token),
+      },
+    });
+    expect(crossOriginGet.statusCode).toBe(200);
+
+    for (const badId of ["not-a-uuid", "short", newId()]) {
+      const response = await postFavorite(fixture, owner.token, badId, { favorite: true });
+      expectError(response, 404, "object_not_found", "Page not found.");
+      expect(response.body).not.toContain("sqlstate");
+      expect(response.body).not.toContain("syntax error");
+    }
+
+    const other = await createOtherWorkspacePage(fixture);
+    const crossWorkspace = await postFavorite(fixture, owner.token, other.page.id, {
+      favorite: true,
+    });
+    expectError(crossWorkspace, 404, "object_not_found", "Page not found.");
+    expect(crossWorkspace.body).not.toContain(other.workspaceId);
+    expect(crossWorkspace.body).not.toContain("Secret cross page");
+    expect(await favoriteRows(fixture)).toHaveLength(beforeRows.length);
   }, 30_000);
 });

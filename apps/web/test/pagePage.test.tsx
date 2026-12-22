@@ -1413,7 +1413,13 @@ describe("auth-guarded routing via App", () => {
       expect(call.path.startsWith("/api/prototype")).toBe(false);
       expect(call.path.startsWith("/prototype")).toBe(false);
     }
-    expect(localStorage.length).toBe(0);
+    // Visiting an active page records only its id in the non-secret `oo.recent`
+    // list; no session, token or other secrets are stored by the web app.
+    expect([
+      ...Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index)),
+    ]).toEqual(["oo.recent"]);
+    expect(JSON.parse(localStorage.getItem("oo.recent") ?? "null")).toContain("abc-123");
+    expect(localStorage.getItem("oo.recent")).not.toContain("token");
     expect(sessionStorage.length).toBe(0);
     expect(document.cookie).not.toContain("oo_session");
   });

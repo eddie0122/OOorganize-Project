@@ -20,6 +20,8 @@ import {
 } from "../api/pages.js";
 import { useOptionalAuth } from "../auth/AuthProvider.js";
 import { editorUserFromAuth, ProductionEditor } from "../live/ProductionEditor.js";
+import { Breadcrumbs } from "./Breadcrumbs.js";
+import { FavoriteButton } from "./FavoriteButton.js";
 import styles from "./PagePage.module.css";
 import {
   mergePageOptions,
@@ -29,6 +31,7 @@ import {
   pageIconEmoji,
   readPageOptions,
 } from "./pageOptions.js";
+import { notifyRecentPagesChanged, recordRecentPage } from "./recentPages.js";
 
 type LoadState =
   | { readonly status: "loading"; readonly pageId: string }
@@ -148,6 +151,10 @@ export function PagePage() {
         setDraft(text);
         pageRef.current = page;
         setLoadState({ status: "ready", pageId, page });
+        if (!page.inTrash) {
+          recordRecentPage(pageId);
+          notifyRecentPagesChanged();
+        }
       })
       .catch((caught: unknown) => {
         if (controller.signal.aborted || loadSequenceRef.current !== sequence) return;
@@ -696,6 +703,7 @@ export function PagePage() {
           )}
         </section>
       )}
+      {!isTrashed && <Breadcrumbs pageId={pageId} />}
       {cover !== null && <img className={styles.cover} src={cover} alt="Page cover" />}
       <div className={styles.header}>
         {workspaceName !== null && <p className={styles.meta}>{workspaceName}</p>}
@@ -718,6 +726,7 @@ export function PagePage() {
             onBlur={() => requestSave()}
             onKeyDown={handleKeyDown}
           />
+          {!isTrashed && <FavoriteButton pageId={page.id} />}
           <button
             ref={optionsButtonRef}
             type="button"
