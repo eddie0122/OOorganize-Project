@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import {
   getPage,
@@ -8,6 +8,7 @@ import {
   updatePage,
 } from "../api/pages.js";
 import { useOptionalAuth } from "../auth/AuthProvider.js";
+import { editorUserFromAuth, ProductionEditor } from "../live/ProductionEditor.js";
 import styles from "./PagePage.module.css";
 
 type LoadState =
@@ -32,6 +33,8 @@ export function PagePage() {
   const auth = useOptionalAuth();
   const workspaceName =
     auth?.state.status === "signed-in" ? auth.state.session.workspace.name : null;
+  const signedInUser = auth?.state.status === "signed-in" ? auth.state.session.user : null;
+  const editorUser = useMemo(() => editorUserFromAuth(signedInUser), [signedInUser]);
 
   const [attempt, setAttempt] = useState(0);
   const [loadState, setLoadState] = useState<LoadState>(() => ({ status: "loading", pageId }));
@@ -276,7 +279,7 @@ export function PagePage() {
         </div>
       </div>
       <section aria-label="Page content" data-testid="page-editor-slot" className={styles.content}>
-        <p className={styles.contentPlaceholder}>The editor will be mounted here.</p>
+        <ProductionEditor pageId={pageId} user={editorUser} />
       </section>
     </article>
   );

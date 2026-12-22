@@ -1,0 +1,397 @@
+// @vitest-environment happy-dom
+import { WebSocketStatus } from "@hocuspocus/provider";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AuthUser } from "../src/api/auth.js";
+import {
+  collabDocumentName,
+  collabUrl,
+  editorUserFromAuth,
+  ProductionEditor,
+} from "../src/live/ProductionEditor.js";
+
+const hoisted = vi.hoisted(() => {
+  type Listener = (payload?: unknown) => void;
+
+  class FakePageProvider {
+    static instances: FakePageProvider[] = [];
+    static failNext = false;
+    readonly configuration: {
+      name: string;
+      document: { destroy: () => void };
+      url: string;
+      websocketProvider: { disconnect: ReturnType<typeof vi.fn> };
+    };
+    readonly awareness = { clientID: 123 };
+    readonly #listeners = new Map<string, Set<Listener>>();
+    destroyed = false;
+    readonly on = vi.fn((event: string, listener: Listener) => {
+      let set = this.#listeners.get(event);
+      if (!set) {
+        set = new Set();
+        this.#listeners.set(event, set);
+      }
+      set.add(listener);
+      return this;
+    });
+    readonly off = vi.fn((event: string, listener: Listener) => {
+      this.#listeners.get(event)?.delete(listener);
+      return this;
+    });
+    readonly destroy = vi.fn(() => {
+      this.destroyed = true;
+    });
+
+    constructor(configuration: {
+      name: string;
+      document: { destroy: () => void };
+      url: string;
+    }) {
+      if (FakePageProvider.failNext) {
+        FakePageProvider.failNext = false;
+        throw new Error("raw constructor failure");
+      }
+      this.configuration = {
+        ...configuration,
+        websocketProvider: { disconnect: vi.fn() },
+      };
+      FakePageProvider.instances.push(this);
+    }
+
+    emit(event: string, payload?: unknown): void {
+      for (const listener of [...(this.#listeners.get(event) ?? [])]) {
+        listener(payload);
+      }
+    }
+
+    listenerCount(event?: string): number {
+      if (event !== undefined) return this.#listeners.get(event)?.size ?? 0;
+      let total = 0;
+      for (const set of this.#listeners.values()) total += set.size;
+      return total;
+    }
+  }
+
+  interface CapturedPageEditorProps {
+    doc: { destroy: () => void };
+    provider?: { awareness?: unknown };
+    user: { name: string; color: string };
+  }
+
+  const pageEditorProps: CapturedPageEditorProps[] = [];
+  const repairs: Array<{ doc: unknown; stop: ReturnType<typeof vi.fn> }> = [];
+
+  return { FakePageProvider, pageEditorProps, repairs };
+});
+
+vi.mock("../src/live/PageProvider.js", () => ({
+  PageProvider: hoisted.FakePageProvider,
+}));
+
+vi.mock("../src/editor/PageEditor.js", () => ({
+  PageEditor: (props: {
+    doc: { destroy: () => void };
+    provider?: { awareness?: unknown };
+    user: { name: string; color: string };
+  }) => {
+    hoisted.pageEditorProps.push(props);
+    return (
+      <p data-testid="production-page-editor" data-user-name={props.user.name}>
+        Editor {props.user.name}
+      </p>
+    );
+  },
+}));
+
+vi.mock("@ooorganize/editor", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@ooorganize/editor")>();
+  return {
+    ...actual,
+    installMergeRepair: (doc: Parameters<typeof actual.installMergeRepair>[0]) => {
+      const stop = actual.installMergeRepair(doc);
+      const wrapped = vi.fn(stop);
+      hoisted.repairs.push({ doc, stop: wrapped });
+      return wrapped;
+    },
+  };
+});
+
+const PAGE_ID = "AAAAAAAAAAAA4AAA8AAAAAAAAAAAAAAA";
+const CANONICAL_PAGE_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const USER = { name: "Ada Lovelace", color: "#2563eb" };
+
+function renderEditor(pageId = PAGE_ID) {
+  return render(<ProductionEditor pageId={pageId} user={USER} />);
+}
+
+function lastProvider() {
+  const provider = hoisted.FakePageProvider.instances.at(-1);
+  if (!provider) throw new Error("No PageProvider was created");
+  return provider;
+}
+
+function lastEditorProps() {
+  const props = hoisted.pageEditorProps.at(-1);
+  if (!props) throw new Error("PageEditor was not rendered");
+  return props;
+}
+
+afterEach(() => {
+  cleanup();
+  hoisted.FakePageProvider.failNext = false;
+  for (const provider of hoisted.FakePageProvider.instances.splice(0)) {
+    provider.destroy();
+  }
+  hoisted.pageEditorProps.length = 0;
+  hoisted.repairs.length = 0;
+});
+
+describe("ProductionEditor connection lifecycle", () => {
+  it("shows Connecting… without an editor until synced, then mounts with doc, awareness and user", () => {
+    renderEditor();
+    expect(screen.getByRole("status").textContent).toBe("Connecting…");
+    expect(screen.queryByTestId("production-page-editor")).toBeNull();
+    expect(hoisted.pageEditorProps).toHaveLength(0);
+
+    const provider = lastProvider();
+    expect(provider.configuration.name).toBe(CANONICAL_PAGE_ID);
+    expect(provider.configuration.url).toBe(
+      collabUrl(window.location.protocol, window.location.host),
+    );
+    expect(provider.configuration.url).not.toContain("token");
+    expect(provider.configuration.url).not.toContain("prototype");
+
+    act(() => {
+      provider.emit("synced", { state: false });
+      provider.emit("status", { status: WebSocketStatus.Connected });
+    });
+    expect(screen.getByRole("status").textContent).toBe("Connecting…");
+    expect(screen.queryByTestId("production-page-editor")).toBeNull();
+
+    act(() => {
+      provider.emit("synced", { state: true });
+    });
+    expect(screen.getByRole("status").textContent).toBe("Connected");
+    expect(screen.getByTestId("production-page-editor")).toBeDefined();
+    expect(screen.getByText("Editor Ada Lovelace")).toBeDefined();
+    const props = lastEditorProps();
+    expect(props.doc).toBe(provider.configuration.document);
+    expect(props.user).toEqual(USER);
+    expect(props.provider).toEqual({ awareness: provider.awareness });
+  });
+
+  it("keeps the editor mounted and shows Reconnecting… for transient status and close", () => {
+    renderEditor();
+    const provider = lastProvider();
+    act(() => {
+      provider.emit("synced", { state: true });
+    });
+    const firstProps = lastEditorProps();
+
+    act(() => {
+      provider.emit("status", { status: WebSocketStatus.Disconnected });
+    });
+    expect(screen.getByRole("status").textContent).toBe("Reconnecting…");
+    expect(screen.getByTestId("production-page-editor")).toBeDefined();
+
+    act(() => {
+      provider.emit("close");
+    });
+    expect(screen.getByRole("status").textContent).toBe("Reconnecting…");
+    expect(screen.getByTestId("production-page-editor")).toBeDefined();
+
+    act(() => {
+      provider.emit("status", { status: WebSocketStatus.Connected });
+    });
+    expect(screen.getByRole("status").textContent).toBe("Connected");
+    expect(screen.getByTestId("production-page-editor")).toBeDefined();
+    expect(lastEditorProps().doc).toBe(firstProps.doc);
+  });
+});
+
+describe("ProductionEditor failures and retry", () => {
+  it("shows a safe auth failure, disconnects and retries with a fresh doc and provider", () => {
+    const view = renderEditor();
+    const first = lastProvider();
+    act(() => {
+      first.emit("synced", { state: true });
+    });
+    const oldDoc = first.configuration.document;
+    const oldDocDestroy = vi.spyOn(oldDoc, "destroy");
+
+    act(() => {
+      first.emit("authenticationFailed", new Error("raw server secret"));
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe("You do not have access to this page, or it no longer exists.");
+    expect(alert.textContent).not.toContain("raw server secret");
+    expect(first.configuration.websocketProvider.disconnect).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("production-page-editor")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    });
+    expect(first.destroy).toHaveBeenCalledTimes(1);
+    expect(oldDocDestroy).toHaveBeenCalledTimes(1);
+    expect(hoisted.repairs[0]?.stop).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("status").textContent).toBe("Connecting…");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(hoisted.FakePageProvider.instances).toHaveLength(2);
+
+    const second = lastProvider();
+    expect(second.configuration.document).not.toBe(oldDoc);
+    expect(second.configuration.name).toBe(CANONICAL_PAGE_ID);
+
+    act(() => {
+      first.emit("synced", { state: true });
+    });
+    expect(screen.getByRole("status").textContent).toBe("Connecting…");
+    expect(screen.queryByTestId("production-page-editor")).toBeNull();
+
+    act(() => {
+      second.emit("synced", { state: true });
+    });
+    expect(screen.getByRole("status").textContent).toBe("Connected");
+    expect(lastEditorProps().doc).toBe(second.configuration.document);
+    view.unmount();
+  });
+
+  it("shows a safe connection failure when the connection closes before the first sync", () => {
+    renderEditor();
+    const provider = lastProvider();
+    act(() => {
+      provider.emit("close");
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe(
+      "Could not connect to the live editor. Check your connection and try again.",
+    );
+    expect(provider.configuration.websocketProvider.disconnect).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("production-page-editor")).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeDefined();
+  });
+
+  it("ignores synced and failure events after a failure has stopped the session", () => {
+    renderEditor();
+    const provider = lastProvider();
+    act(() => {
+      provider.emit("authenticationFailed");
+      provider.emit("synced", { state: true });
+      provider.emit("status", { status: WebSocketStatus.Connected });
+      provider.emit("close");
+    });
+    expect(screen.getByRole("alert").textContent).toBe(
+      "You do not have access to this page, or it no longer exists.",
+    );
+    expect(screen.queryByTestId("production-page-editor")).toBeNull();
+  });
+});
+
+describe("ProductionEditor cleanup and page changes", () => {
+  it("removes listeners, stops repair and destroys provider and doc on unmount", () => {
+    const view = renderEditor();
+    const provider = lastProvider();
+    act(() => {
+      provider.emit("synced", { state: true });
+    });
+    const doc = provider.configuration.document;
+    const docDestroy = vi.spyOn(doc, "destroy");
+    expect(hoisted.repairs).toHaveLength(1);
+
+    view.unmount();
+    expect(provider.off).toHaveBeenCalledWith("synced", expect.any(Function));
+    expect(provider.off).toHaveBeenCalledWith("status", expect.any(Function));
+    expect(provider.off).toHaveBeenCalledWith("close", expect.any(Function));
+    expect(provider.off).toHaveBeenCalledWith("authenticationFailed", expect.any(Function));
+    expect(provider.listenerCount()).toBe(0);
+    expect(provider.destroy).toHaveBeenCalledTimes(1);
+    expect(docDestroy).toHaveBeenCalledTimes(1);
+    expect(hoisted.repairs[0]?.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("recreates the provider and doc on page id change and ignores stale events", () => {
+    const view = renderEditor("page-a");
+    const first = lastProvider();
+    expect(first.configuration.name).toBe("page-a");
+    act(() => {
+      first.emit("synced", { state: true });
+    });
+    expect(screen.getByRole("status").textContent).toBe("Connected");
+    const firstDoc = first.configuration.document;
+    const firstDocDestroy = vi.spyOn(firstDoc, "destroy");
+
+    view.rerender(<ProductionEditor pageId="page-b" user={USER} />);
+    expect(screen.getByRole("status").textContent).toBe("Connecting…");
+    expect(screen.queryByTestId("production-page-editor")).toBeNull();
+    expect(first.destroy).toHaveBeenCalledTimes(1);
+    expect(firstDocDestroy).toHaveBeenCalledTimes(1);
+    expect(hoisted.repairs[0]?.stop).toHaveBeenCalledTimes(1);
+    expect(hoisted.FakePageProvider.instances).toHaveLength(2);
+
+    const second = lastProvider();
+    expect(second.configuration.name).toBe("page-b");
+    act(() => {
+      first.emit("synced", { state: true });
+      first.emit("status", { status: WebSocketStatus.Connected });
+    });
+    expect(screen.getByRole("status").textContent).toBe("Connecting…");
+    expect(screen.queryByTestId("production-page-editor")).toBeNull();
+
+    act(() => {
+      second.emit("synced", { state: true });
+    });
+    expect(screen.getByRole("status").textContent).toBe("Connected");
+    expect(lastEditorProps().doc).toBe(second.configuration.document);
+    view.unmount();
+  });
+});
+
+describe("ProductionEditor helpers", () => {
+  it("builds same-origin ws(s) URLs, canonical names and deterministic users", () => {
+    expect(collabUrl("https:", "app.example.test")).toBe("wss://app.example.test/collab");
+    expect(collabUrl("http:", "localhost:7788")).toBe("ws://localhost:7788/collab");
+    expect(collabUrl("https:", "app.example.test")).not.toContain("token");
+    expect(collabDocumentName(PAGE_ID)).toBe(CANONICAL_PAGE_ID);
+    expect(collabDocumentName("plain-page-id")).toBe("plain-page-id");
+
+    const full: AuthUser = {
+      id: "user-1",
+      email: "ada@example.test",
+      name: "  Ada Lovelace  ",
+      avatarUrl: null,
+    };
+    expect(editorUserFromAuth(full)).toEqual({ name: "Ada Lovelace", color: expect.any(String) });
+    expect(editorUserFromAuth(full)).toEqual(editorUserFromAuth({ ...full }));
+    expect(editorUserFromAuth(full).color).toMatch(/^#[0-9a-f]{6}$/);
+    expect(editorUserFromAuth({ ...full, name: "   " }).name).toBe("ada@example.test");
+    expect(editorUserFromAuth({ ...full, name: null, email: "  " }).name).toBe("User");
+    expect(editorUserFromAuth(null).name).toBe("User");
+    expect(editorUserFromAuth(null).color).toMatch(/^#[0-9a-f]{6}$/);
+    expect(editorUserFromAuth({ ...full, id: "user-2" }).color).not.toBe(
+      editorUserFromAuth({ ...full, id: "user-1" }).color,
+    );
+
+    const unsafe = editorUserFromAuth({
+      ...full,
+      id: "user-3",
+      name: "<img src=x onerror=alert(1)>",
+    });
+    expect(unsafe.name).toBe("<img src=x onerror=alert(1)>");
+  });
+
+  it("shows a safe connection failure when the provider cannot be constructed", () => {
+    hoisted.FakePageProvider.failNext = true;
+    renderEditor();
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe(
+      "Could not connect to the live editor. Check your connection and try again.",
+    );
+    expect(alert.textContent).not.toContain("raw constructor failure");
+    expect(screen.queryByTestId("production-page-editor")).toBeNull();
+    expect(hoisted.repairs).toHaveLength(1);
+    expect(hoisted.repairs[0]?.stop).toHaveBeenCalledTimes(1);
+    expect(hoisted.FakePageProvider.instances).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeDefined();
+  });
+});

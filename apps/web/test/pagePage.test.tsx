@@ -24,6 +24,29 @@ vi.mock("../src/pages/PrototypePage.js", () => ({
   default: () => <p>Prototype page</p>,
 }));
 
+vi.mock("../src/live/ProductionEditor.js", () => ({
+  ProductionEditor: ({
+    pageId,
+    user,
+  }: {
+    pageId: string;
+    user: { name: string; color: string };
+  }) => (
+    <p
+      data-testid="production-editor"
+      data-page-id={pageId}
+      data-user-name={user.name}
+      data-user-color={user.color}
+    >
+      Editor for {pageId}
+    </p>
+  ),
+  editorUserFromAuth: (user: { name?: string | null; email?: string; id?: string } | null) => ({
+    name: user?.name?.trim() || user?.email?.trim() || "User",
+    color: "#3e6b8c",
+  }),
+}));
+
 function rich(text: string): PageSummary["title"] {
   return text.length === 0 ? [] : [{ type: "text", text: { content: text, link: null } }];
 }
@@ -132,6 +155,9 @@ describe("page shell loading and ready views", () => {
     expect(icon.getAttribute("aria-hidden")).toBe("true");
     expect(screen.getByTestId("page-editor-slot")).toBeDefined();
     expect(screen.getByRole("region", { name: "Page content" })).toBeDefined();
+    const editor = screen.getByTestId("production-editor");
+    expect(editor.getAttribute("data-page-id")).toBe("abc-123");
+    expect(editor.getAttribute("data-user-name")).toBe("Olivia Owner");
     await waitFor(() => expect(document.title).toBe("Hello"));
 
     view.unmount();
@@ -145,6 +171,8 @@ describe("page shell loading and ready views", () => {
     const input = (await screen.findByRole("textbox", { name: "Page title" })) as HTMLInputElement;
     expect(input.value).toBe("");
     expect(input.placeholder).toBe("Untitled");
+    expect(screen.getByTestId("production-editor").getAttribute("data-page-id")).toBe("abc-123");
+    expect(screen.getByTestId("production-editor").getAttribute("data-user-name")).toBe("User");
     await waitFor(() => expect(document.title).toBe("Untitled"));
     expect(screen.queryByText("Test Workspace")).toBeNull();
   });
@@ -758,6 +786,10 @@ describe("auth-guarded routing via App", () => {
     const input = (await screen.findByRole("textbox", { name: "Page title" })) as HTMLInputElement;
     expect(input.value).toBe("Integrated");
     expect(screen.getByTestId("page-editor-slot")).toBeDefined();
+    expect(screen.getByTestId("production-editor").getAttribute("data-page-id")).toBe("abc-123");
+    expect(screen.getByTestId("production-editor").getAttribute("data-user-name")).toBe(
+      "Olivia Owner",
+    );
     expect(screen.getByRole("banner")).toBeDefined();
     expect(screen.getByRole("complementary", { name: "Sidebar" })).toBeDefined();
     expect(screen.getByRole("main")).toBeDefined();

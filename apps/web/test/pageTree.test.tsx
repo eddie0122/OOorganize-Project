@@ -43,6 +43,29 @@ vi.mock("../src/pages/PrototypePage.js", () => ({
   default: () => <p>Prototype page</p>,
 }));
 
+vi.mock("../src/live/ProductionEditor.js", () => ({
+  ProductionEditor: ({
+    pageId,
+    user,
+  }: {
+    pageId: string;
+    user: { name: string; color: string };
+  }) => (
+    <p
+      data-testid="production-editor"
+      data-page-id={pageId}
+      data-user-name={user.name}
+      data-user-color={user.color}
+    >
+      Editor for {pageId}
+    </p>
+  ),
+  editorUserFromAuth: (user: { name?: string | null; email?: string; id?: string } | null) => ({
+    name: user?.name?.trim() || user?.email?.trim() || "User",
+    color: "#3e6b8c",
+  }),
+}));
+
 const ISO = "2026-12-23T00:00:00.000Z";
 
 function rich(text: string): PageSummary["title"] {

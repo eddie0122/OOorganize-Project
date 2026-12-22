@@ -18,10 +18,18 @@ declare global {
   }
 }
 
+export interface PageEditorUser {
+  name: string;
+  color: string;
+}
+
 export interface PageEditorProps {
   doc: Y.Doc;
   provider?: CollaborationOptions["provider"];
+  user?: PageEditorUser;
 }
+
+const DEFAULT_USER: PageEditorUser = { name: "Local user", color: "#3e6b8c" };
 
 function readTheme(): Theme {
   return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
@@ -46,8 +54,9 @@ function isColumnBlockType(type: string | undefined): boolean {
 }
 
 /** The BlockNote editor bound to one Y.Doc, following the app theme live. */
-export function PageEditor({ doc, provider }: PageEditorProps) {
+export function PageEditor({ doc, provider, user }: PageEditorProps) {
   const [theme, setTheme] = useState<Theme>(readTheme);
+  const activeUser = user ?? DEFAULT_USER;
 
   const editor = useCreateBlockNote(
     {
@@ -55,7 +64,7 @@ export function PageEditor({ doc, provider }: PageEditorProps) {
       extensions: [
         CollaborationExtension({
           fragment: doc.getXmlFragment(DOCUMENT_FRAGMENT),
-          user: { name: "Local user", color: "#3e6b8c" },
+          user: { name: activeUser.name, color: activeUser.color },
           ...(provider ? { provider } : {}),
         }),
       ],
