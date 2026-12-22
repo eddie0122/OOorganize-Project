@@ -1,4 +1,20 @@
 export { type BuildAppOptions, buildApp } from "./app.js";
+export {
+  type AuthenticatedContext,
+  assertSameOrigin,
+  type CookieMap,
+  clearSessionCookieHeader,
+  parseCookies,
+  type RequestAuth,
+  readSessionToken,
+  registerAuth,
+  requireAuth,
+  requireCan,
+  SESSION_COOKIE_NAME,
+  type SessionCookieOptions,
+  sameOriginGuard,
+  sessionCookieHeader,
+} from "./auth.js";
 export { type LogLevel, loadConfig, type ServerConfig } from "./config.js";
 export {
   attachCollab,
