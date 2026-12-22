@@ -196,3 +196,27 @@ export const workspaceMemberships = pgTable(
       .where(sql`${table.role} = 'owner'`),
   ],
 );
+
+export const files = pgTable(
+  "files",
+  {
+    id: uuid("id").primaryKey().$defaultFn(newId),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    pageId: uuid("page_id").references(() => pages.id, { onDelete: "cascade" }),
+    createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+    name: text("name").notNull(),
+    storageKey: text("storage_key").notNull(),
+    mimeType: text("mime_type").notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    checksum: text("checksum").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("files_storage_key_key").on(table.storageKey),
+    index("files_workspace_page_idx").on(table.workspaceId, table.pageId),
+    index("files_created_by_idx").on(table.createdBy),
+    check("files_size_bytes_check", sql`${table.sizeBytes} >= 0`),
+  ],
+);
