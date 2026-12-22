@@ -37,4 +37,5 @@ export {
   type PageEventType,
   registerEventRoutes,
 } from "./events.js";
+export { registerFileRoutes } from "./files.js";
 export { registerPageRoutes } from "./pages.js";

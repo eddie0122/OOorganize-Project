@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import fastifyStatic from "@fastify/static";
-import { newId } from "@ooorganize/core";
+import { createLocalFileStorage, newId } from "@ooorganize/core";
 import type { DatabaseHandle } from "@ooorganize/db";
 import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import { registerAuth } from "./auth.js";
@@ -12,6 +12,7 @@ import { PageDocuments } from "./documents/PageDocuments.js";
 import { registerPrototypeRoutes } from "./documents/routes.js";
 import { errorBody, registerApiErrors, sendApiError } from "./errors.js";
 import { MetadataBroadcaster, registerEventRoutes } from "./events.js";
+import { registerFileRoutes } from "./files.js";
 import { registerPageRoutes } from "./pages.js";
 
 /** How long `GET /api/health` waits for a database ping before answering 503. */
@@ -88,6 +89,8 @@ export async function buildApp({
   app.decorate("metadataBroadcaster", metadataBroadcaster);
   registerEventRoutes(app, metadataBroadcaster);
   registerPageRoutes(app, database.db, metadataBroadcaster);
+  const fileStorage = createLocalFileStorage(join(config.dataDir, "files"));
+  registerFileRoutes(app, database.db, fileStorage);
 
   const pageDocuments = new PageDocuments(database, {
     warn: (obj, msg) => app.log.warn(obj, msg),
