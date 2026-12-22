@@ -70,14 +70,18 @@ export function TopBar({ sidebarOpen, onToggleSidebar }: TopBarProps) {
         : session.user.email
       : null;
 
-  // Ctrl+K / Cmd+K opens the search dialog while signed in. Composition, held
-  // keys and AltGr (which reports ctrlKey plus altKey) are ignored.
+  // Ctrl+K / Cmd+K and Ctrl+P / Cmd+P open the search dialog while signed in.
+  // Composition, held keys and AltGr (which reports ctrlKey plus altKey) are
+  // ignored, as is a shifted P.
   useEffect(() => {
     if (session === null) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.isComposing || event.altKey || event.repeat) return;
       if (!event.ctrlKey && !event.metaKey) return;
-      if (event.key.toLowerCase() !== "k" && event.code !== "KeyK") return;
+      const key = event.key.toLowerCase();
+      const isK = key === "k" || event.code === "KeyK";
+      const isP = !event.shiftKey && (key === "p" || event.code === "KeyP");
+      if (!isK && !isP) return;
       event.preventDefault();
       setSearchOpen(true);
     }
@@ -104,7 +108,8 @@ export function TopBar({ sidebarOpen, onToggleSidebar }: TopBarProps) {
           type="button"
           className={styles.searchButton}
           aria-label="Search"
-          aria-keyshortcuts="Control+K Meta+K"
+          aria-keyshortcuts="Control+K Meta+K Control+P Meta+P"
+          title="Search (Ctrl+K or Ctrl+P)"
           onClick={() => {
             searchButtonRef.current?.focus();
             setSearchOpen(true);

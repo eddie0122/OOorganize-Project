@@ -1,6 +1,23 @@
 export { columnConfig, columnListConfig } from "./columns.js";
+export {
+  bookmarkConfig,
+  breadcrumbConfig,
+  childPageConfig,
+  embedConfig,
+  isSafeHttpsUrl,
+  isSafeHttpUrl,
+  safeHttpsUrl,
+  safeHttpUrl,
+  tableOfContentsConfig,
+} from "./extraBlocks.js";
 export { canonicalUuid, deterministicUuid, newUuid } from "./ids.js";
 export { calloutConfig, equationConfig, inlineEquationConfig } from "./mainBlocks.js";
+export {
+  dateMentionConfig,
+  dateMentionSpec,
+  pageMentionConfig,
+  pageMentionSpec,
+} from "./mentions.js";
 export { installMergeRepair, repairStructure } from "./mergeRepair.js";
 export {
   BlockNotFoundError,

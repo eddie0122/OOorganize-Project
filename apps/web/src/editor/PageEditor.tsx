@@ -15,9 +15,10 @@ import {
   useEditorState,
 } from "@blocknote/react";
 import { DOCUMENT_FRAGMENT, type EditorBlock, editorSchema } from "@ooorganize/editor";
-import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type * as Y from "yjs";
 import columnStyles from "./columns.module.css";
+import { PagePickerDialog, UrlBlockDialog } from "./ExtraBlockDialogs.js";
 import {
   getTurnIntoItems,
   isSafeLinkHref,
@@ -25,11 +26,20 @@ import {
   safeLinkHref,
   turnIntoBlock,
 } from "./editorParity.js";
+import { insertPageSelection, insertUrlBlock, syncTableOfContents } from "./extraBlockActions.js";
 import styles from "./PageEditor.module.css";
-import { EditorSlashMenu } from "./slashMenu.js";
+import {
+  EditorMentionMenu,
+  EditorSlashMenu,
+  type MentionPage,
+  type SlashMenuOptions,
+} from "./slashMenu.js";
 
 type Editor = typeof editorSchema.BlockNoteEditor;
 type Theme = "light" | "dark";
+type EditorDialog =
+  | { readonly kind: "page"; readonly mode: "link" | "child" }
+  | { readonly kind: "url"; readonly target: "bookmark" | "embed" };
 
 declare global {
   interface Window {
@@ -52,6 +62,17 @@ export interface PageEditorProps {
    * omit it to keep BlockNote's default (no upload) behavior.
    */
   uploadFile?: (file: File) => Promise<string>;
+  /**
+   * Pages offered by the `@` mention menu and the page picker. Read through a
+   * ref so prop changes never recreate the editor; omit it for dates-only
+   * mentions and an empty page picker.
+   */
+  mentionPages?: readonly MentionPage[];
+  /**
+   * Current newline-separated page breadcrumb labels for the Breadcrumb slash
+   * item. Read through a ref so prop changes never recreate the editor.
+   */
+  breadcrumbText?: string;
 }
 
 const DEFAULT_USER: PageEditorUser = { name: "Local user", color: "#3e6b8c" };
@@ -59,6 +80,14 @@ const LINK_ERROR = "Enter a safe http(s), mailto or relative link.";
 
 function readTheme(): Theme {
   return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+}
+
+function focusEditorSafely(editor: Editor): void {
+  try {
+    editor.focus();
+  } catch {
+    // The editor may be unmounted while a dialog closes.
+  }
 }
 
 function findSingleColumnLists(blocks: EditorBlock[]): EditorBlock[] {
@@ -400,14 +429,48 @@ function TurnIntoControl({ editor }: { editor: Editor }) {
 }
 
 /** The BlockNote editor bound to one Y.Doc, following the app theme live. */
-export function PageEditor({ doc, provider, user, uploadFile }: PageEditorProps) {
+export function PageEditor({
+  doc,
+  provider,
+  user,
+  uploadFile,
+  mentionPages,
+  breadcrumbText,
+}: PageEditorProps) {
   const [theme, setTheme] = useState<Theme>(readTheme);
+  const [dialog, setDialog] = useState<EditorDialog | null>(null);
   const activeUser = user ?? DEFAULT_USER;
   const uploadFileRef = useRef(uploadFile);
+  const mentionPagesRef = useRef<readonly MentionPage[]>(mentionPages ?? []);
+  const breadcrumbTextRef = useRef(breadcrumbText ?? "");
+  const openPagePicker = useCallback((mode: "link" | "child") => {
+    setDialog({ kind: "page", mode });
+  }, []);
+  const openUrlDialog = useCallback((kind: "bookmark" | "embed") => {
+    setDialog({ kind: "url", target: kind });
+  }, []);
+  const slashOptionsRef = useRef<SlashMenuOptions>({
+    openPagePicker,
+    openUrlDialog,
+    breadcrumbText: breadcrumbTextRef.current,
+  });
 
   useEffect(() => {
     uploadFileRef.current = uploadFile;
   }, [uploadFile]);
+
+  useEffect(() => {
+    mentionPagesRef.current = mentionPages ?? [];
+  }, [mentionPages]);
+
+  useEffect(() => {
+    breadcrumbTextRef.current = breadcrumbText ?? "";
+    slashOptionsRef.current = {
+      openPagePicker,
+      openUrlDialog,
+      breadcrumbText: breadcrumbTextRef.current,
+    };
+  }, [breadcrumbText, openPagePicker, openUrlDialog]);
 
   const editor = useCreateBlockNote(
     {
@@ -499,6 +562,14 @@ export function PageEditor({ doc, provider, user, uploadFile }: PageEditorProps)
   }, [editor]);
 
   useEffect(() => {
+    syncTableOfContents(editor);
+    const unsubscribe = editor.onChange((current) => {
+      syncTableOfContents(current);
+    });
+    return unsubscribe;
+  }, [editor]);
+
+  useEffect(() => {
     if (!(import.meta.env.DEV || import.meta.env.VITE_E2E === "1")) {
       return;
     }
@@ -522,10 +593,42 @@ export function PageEditor({ doc, provider, user, uploadFile }: PageEditorProps)
         formattingToolbar={false}
         linkToolbar={false}
       >
-        <EditorSlashMenu editor={editor} />
+        <EditorSlashMenu editor={editor} optionsRef={slashOptionsRef} />
+        <EditorMentionMenu editor={editor} pagesRef={mentionPagesRef} />
         <FormattingToolbarController formattingToolbar={ParityFormattingToolbar} />
         <LinkToolbarController linkToolbar={ParityLinkToolbar} />
       </BlockNoteView>
+      {dialog?.kind === "page" && (
+        <PagePickerDialog
+          mode={dialog.mode}
+          pages={mentionPages ?? []}
+          onSelect={(page) => {
+            const mode = dialog.mode;
+            setDialog(null);
+            insertPageSelection(editor, mode, page);
+            focusEditorSafely(editor);
+          }}
+          onClose={() => {
+            setDialog(null);
+            focusEditorSafely(editor);
+          }}
+        />
+      )}
+      {dialog?.kind === "url" && (
+        <UrlBlockDialog
+          kind={dialog.target}
+          onSubmit={(values) => {
+            const kind = dialog.target;
+            setDialog(null);
+            insertUrlBlock(editor, kind, values);
+            focusEditorSafely(editor);
+          }}
+          onClose={() => {
+            setDialog(null);
+            focusEditorSafely(editor);
+          }}
+        />
+      )}
     </div>
   );
 }

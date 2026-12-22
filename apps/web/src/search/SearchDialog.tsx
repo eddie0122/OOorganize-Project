@@ -29,9 +29,9 @@ function resultTitle(result: SearchResult): string {
 }
 
 /**
- * Modal workspace search dialog. Opens from the top bar trigger or Ctrl/Cmd+K,
- * debounces queries for 200 ms, aborts stale requests and supports Arrow/Enter
- * keyboard navigation and Escape/backdrop closing.
+ * Modal workspace search dialog. Opens from the top bar trigger, Ctrl/Cmd+K or
+ * Ctrl/Cmd+P, debounces queries for 200 ms, aborts stale requests and supports
+ * Arrow/Enter keyboard navigation and Escape/backdrop closing.
  */
 export function SearchDialog({ open, onClose }: SearchDialogProps) {
   const navigate = useNavigate();
@@ -163,7 +163,10 @@ export function SearchDialog({ open, onClose }: SearchDialogProps) {
     function onShortcut(event: globalThis.KeyboardEvent) {
       if (event.isComposing || event.altKey || event.repeat) return;
       if (!event.ctrlKey && !event.metaKey) return;
-      if (event.key.toLowerCase() !== "k" && event.code !== "KeyK") return;
+      const key = event.key.toLowerCase();
+      const isK = key === "k" || event.code === "KeyK";
+      const isP = !event.shiftKey && (key === "p" || event.code === "KeyP");
+      if (!isK && !isP) return;
       event.preventDefault();
       inputRef.current?.focus();
     }

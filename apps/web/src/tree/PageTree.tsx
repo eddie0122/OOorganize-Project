@@ -2,10 +2,18 @@
  * The sidebar pages section: loading/error states, a nested expandable page
  * tree with create controls and drag-and-drop reorder/nesting/outdent.
  */
-import { type DragEvent as ReactDragEvent, type ReactElement, useRef, useState } from "react";
+import {
+  type DragEvent as ReactDragEvent,
+  type ReactElement,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { NavLink, useNavigate } from "react-router";
 import { type CreatePageInput, type PageTreeNode, pageTitleText } from "../api/pages.js";
 import { ChevronRightIcon, DragHandleIcon, PlusIcon } from "../icons.js";
+import { pageIconEmoji } from "../pages/pageOptions.js";
 import styles from "./PageTree.module.css";
 import {
   computeDropMode,
@@ -14,7 +22,7 @@ import {
   isDescendant,
   resolveDropRequest,
 } from "./treeModel.js";
-import { usePageTree } from "./usePageTree.js";
+import { type PageTreeStatus, usePageTree } from "./usePageTree.js";
 
 interface DropHint {
   readonly targetId: string | null;
@@ -30,14 +38,33 @@ function rowLabel(node: PageTreeNode): string {
   return text.length > 0 ? text : "Untitled";
 }
 
-export function PageTreeSection({ enabled }: { readonly enabled: boolean }) {
+export interface PageTreeState {
+  readonly pages: readonly PageTreeNode[];
+  readonly status: PageTreeStatus;
+}
+
+export function PageTreeSection({
+  enabled,
+  onTreeStateChange,
+}: {
+  readonly enabled: boolean;
+  readonly onTreeStateChange?: (state: PageTreeState) => void;
+}) {
   const controller = usePageTree(enabled);
+
+  // Shares the single tree controller's state with sibling sidebar sections
+  // without adding another tree fetch or event subscription.
+  useEffect(() => {
+    onTreeStateChange?.({ pages: controller.pages, status: controller.status });
+  }, [controller.pages, controller.status, onTreeStateChange]);
+
   const navigate = useNavigate();
   const [collapsedIds, setCollapsedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const draggedIdRef = useRef<string | null>(null);
   const [dropHint, setDropHint] = useState<DropHint | null>(null);
   const [dragError, setDragError] = useState<string | null>(null);
+  const creatingRootRef = useRef(false);
 
   function toggleCollapsed(id: string): void {
     setCollapsedIds((previous) => {
@@ -66,14 +93,33 @@ export function PageTreeSection({ enabled }: { readonly enabled: boolean }) {
     setDropHint(null);
   }
 
-  async function handleCreateRoot(): Promise<void> {
-    setDragError(null);
-    const input: CreatePageInput = { parentType: "workspace", title: "" };
-    const page = await controller.createPage(input);
-    if (page !== null) {
-      navigate(`/p/${encodeURIComponent(page.id)}`);
+  const handleCreateRoot = useCallback(async (): Promise<void> => {
+    if (creatingRootRef.current) return;
+    creatingRootRef.current = true;
+    try {
+      setDragError(null);
+      const input: CreatePageInput = { parentType: "workspace", title: "" };
+      const page = await controller.createPage(input);
+      if (page !== null) {
+        navigate(`/p/${encodeURIComponent(page.id)}`);
+      }
+    } finally {
+      creatingRootRef.current = false;
     }
-  }
+  }, [controller.createPage, navigate]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.isComposing || event.repeat || event.altKey) return;
+      if (!(event.ctrlKey || event.metaKey) || !event.shiftKey) return;
+      if (event.key.toLowerCase() !== "n" && event.code !== "KeyN") return;
+      event.preventDefault();
+      void handleCreateRoot();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [enabled, handleCreateRoot]);
 
   async function handleAddSubpage(node: PageTreeNode): Promise<void> {
     setDragError(null);
@@ -228,7 +274,7 @@ export function PageTreeSection({ enabled }: { readonly enabled: boolean }) {
     const collapsed = collapsedIds.has(node.id);
     const dropMode = dropHint !== null && dropHint.targetId === node.id ? dropHint.mode : undefined;
     const isDragging = draggedId === node.id;
-    const icon = typeof node.icon === "string" && node.icon.trim().length > 0 ? node.icon : null;
+    const icon = pageIconEmoji(node.icon);
 
     const rowClasses = [styles.row];
     if (isDragging) rowClasses.push(styles.dragging);
@@ -310,6 +356,8 @@ export function PageTreeSection({ enabled }: { readonly enabled: boolean }) {
             type="button"
             className={styles.newPageButton}
             disabled={controller.pending}
+            aria-keyshortcuts="Control+Shift+N Meta+Shift+N"
+            title="New page (Ctrl+Shift+N)"
             onClick={() => {
               void handleCreateRoot();
             }}

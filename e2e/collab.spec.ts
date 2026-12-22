@@ -1,6 +1,10 @@
 import { type BrowserContext, chromium, expect, type Page, test } from "@playwright/test";
 import { removeServerDir, startCollabServer } from "./collabServer.js";
 
+const MOD = process.platform === "darwin" ? "Meta" : "Control";
+const END = `${MOD}+End`;
+const MOVE_BLOCK_DOWN = `Shift+${MOD}+ArrowDown`;
+
 interface BlockNode {
   id: string;
   type: string;
@@ -177,7 +181,7 @@ test.describe("live prototype collab", () => {
       await waitForText(b.page, "Alpha");
 
       await b.page.locator(".bn-editor").click();
-      await b.page.keyboard.press("Control+End");
+      await b.page.keyboard.press(END);
       await b.page.keyboard.press("Enter");
 
       const httpInsert = api(server.baseURL, "POST", `/api/prototype/pages/${pageId}/blocks`, {
@@ -210,10 +214,10 @@ test.describe("live prototype collab", () => {
           await expect(page.getByText("Connected")).toBeVisible({ timeout: 20_000 });
         }
         await a.page.locator(".bn-editor").click();
-        await a.page.keyboard.press("Control+End");
+        await a.page.keyboard.press(END);
         await a.page.keyboard.type(" After restart");
         await b.page.locator(".bn-editor").click();
-        await b.page.keyboard.press("Control+End");
+        await b.page.keyboard.press(END);
         await b.page.keyboard.type(" Again");
         for (const page of [a.page, b.page]) {
           for (const text of ["Alpha", "Beta", "From HTTP", "After restart", "Again"]) {
@@ -817,8 +821,8 @@ test.describe("live prototype collab", () => {
       await waitForText(b.page, "Second cat cat");
 
       await a.page.getByText("First", { exact: true }).click();
-      await a.page.keyboard.press("Shift+Control+ArrowDown");
-      await a.page.keyboard.press("Shift+Control+ArrowDown");
+      await a.page.keyboard.press(MOVE_BLOCK_DOWN);
+      await a.page.keyboard.press(MOVE_BLOCK_DOWN);
       await expect
         .poll(async () => nonEmptyTexts(a.page), { timeout: 10_000 })
         .toEqual(["Second", "Third", "First"]);

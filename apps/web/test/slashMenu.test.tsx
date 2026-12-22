@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { BlockNoteEditor, filterSuggestionItems } from "@blocknote/core";
 import { editorSchema } from "@ooorganize/editor";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { getSlashMenuItems } from "../src/editor/slashMenu.js";
 
 type Editor = typeof editorSchema.BlockNoteEditor;
@@ -173,5 +173,124 @@ describe("slash menu block insertion", () => {
     const toggleHeading = editor.getBlock(toggleHeadingId);
     expect(toggleHeading?.type).toBe("heading");
     expect(toggleHeading?.props).toMatchObject({ level: 1, isToggleable: true });
+  });
+});
+
+describe("extra block slash menu items", () => {
+  it("lists each extra item once with Korean aliases and keeps default Table once", () => {
+    const editor = createEditor();
+    const items = getSlashMenuItems(editor);
+    const extraTitles = [
+      "Link to page",
+      "Child page",
+      "Breadcrumb",
+      "Table of contents",
+      "Bookmark",
+      "Embed",
+    ];
+    for (const title of extraTitles) {
+      expect(
+        items.filter((item) => item.title === title),
+        title,
+      ).toHaveLength(1);
+    }
+    expect(items.filter((item) => item.title === "Table")).toHaveLength(1);
+    expect(mustItem(editor, "Link to page").aliases).toEqual(
+      expect.arrayContaining(["link to page", "링크"]),
+    );
+    expect(mustItem(editor, "Child page").aliases).toEqual(
+      expect.arrayContaining(["child page", "하위 페이지"]),
+    );
+    expect(mustItem(editor, "Breadcrumb").aliases).toEqual(
+      expect.arrayContaining(["breadcrumb", "경로"]),
+    );
+    expect(mustItem(editor, "Table of contents").aliases).toEqual(
+      expect.arrayContaining(["toc", "목차"]),
+    );
+    expect(mustItem(editor, "Bookmark").aliases).toEqual(
+      expect.arrayContaining(["bookmark", "북마크"]),
+    );
+    expect(mustItem(editor, "Embed").aliases).toEqual(expect.arrayContaining(["embed", "임베드"]));
+    expect(filterSuggestionItems(items, "링크").map((item) => item.title)).toContain(
+      "Link to page",
+    );
+    expect(filterSuggestionItems(items, "목차").map((item) => item.title)).toContain(
+      "Table of contents",
+    );
+  });
+
+  it("invokes page picker and URL dialog callbacks and tolerates missing options", () => {
+    const editor = createEditor();
+    const openPagePicker = vi.fn();
+    const openUrlDialog = vi.fn();
+    const items = getSlashMenuItems(editor, { openPagePicker, openUrlDialog });
+    items.find((item) => item.title === "Link to page")?.onItemClick();
+    items.find((item) => item.title === "Child page")?.onItemClick();
+    items.find((item) => item.title === "Bookmark")?.onItemClick();
+    items.find((item) => item.title === "Embed")?.onItemClick();
+    expect(openPagePicker.mock.calls).toEqual([["link"], ["child"]]);
+    expect(openUrlDialog.mock.calls).toEqual([["bookmark"], ["embed"]]);
+
+    const plainItems = getSlashMenuItems(editor);
+    expect(() =>
+      plainItems.find((item) => item.title === "Link to page")?.onItemClick(),
+    ).not.toThrow();
+    expect(() =>
+      plainItems.find((item) => item.title === "Child page")?.onItemClick(),
+    ).not.toThrow();
+    expect(() => plainItems.find((item) => item.title === "Bookmark")?.onItemClick()).not.toThrow();
+    expect(() => plainItems.find((item) => item.title === "Embed")?.onItemClick()).not.toThrow();
+  });
+
+  it("inserts breadcrumb with supplied normalized text, falls back to Home and preserves content", () => {
+    const editor = createEditor();
+    const firstId = focusFirstBlock(editor);
+    const options = { breadcrumbText: "Root\n  Child  " };
+    getSlashMenuItems(editor, options)
+      .find((item) => item.title === "Breadcrumb")
+      ?.onItemClick();
+    const inserted = editor.getBlock(firstId);
+    expect(inserted?.type).toBe("breadcrumb");
+    expect(inserted?.props).toMatchObject({ items: "Root\nChild" });
+
+    const fallbackEditor = createEditor();
+    const fallbackId = focusFirstBlock(fallbackEditor);
+    mustItem(fallbackEditor, "Breadcrumb").onItemClick();
+    expect(fallbackEditor.getBlock(fallbackId)?.props).toMatchObject({ items: "Home" });
+
+    const contentEditor = createEditor();
+    const contentId = focusFirstBlock(contentEditor);
+    contentEditor.updateBlock(contentId, { content: "keep me" });
+    contentEditor.setTextCursorPosition(contentId, "end");
+    getSlashMenuItems(contentEditor, { breadcrumbText: "Path" })
+      .find((item) => item.title === "Breadcrumb")
+      ?.onItemClick();
+    expect(contentEditor.getBlock(contentId)?.content).toEqual([
+      { type: "text", text: "keep me", styles: {} },
+    ]);
+    const breadcrumb = contentEditor.document.find((block) => block.type === "breadcrumb");
+    expect(breadcrumb?.props).toMatchObject({ items: "Path" });
+  });
+
+  it("inserts table of contents and fills it from existing headings", () => {
+    const editor = createEditor();
+    const first = editor.document[0];
+    if (!first) throw new Error("Editor has no blocks");
+    editor.updateBlock(first.id, {
+      type: "heading",
+      props: { level: 1 },
+      content: "Intro",
+    });
+    const [paragraph] = editor.insertBlocks(
+      [{ type: "paragraph", content: "" }],
+      first.id,
+      "after",
+    );
+    if (!paragraph) throw new Error("Paragraph was not inserted");
+    editor.setTextCursorPosition(paragraph.id, "start");
+    mustItem(editor, "Table of contents").onItemClick();
+    const toc = editor.document.find((block) => block.type === "tableOfContents");
+    expect(toc?.props).toMatchObject({ items: "Intro" });
+    expect(editor.getBlock(paragraph.id)?.type).toBe("tableOfContents");
   });
 });

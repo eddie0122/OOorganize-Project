@@ -44,6 +44,31 @@ function contentText(content: unknown): string {
     }
     return "";
   }
+  if (record.type === "pageMention") {
+    const props = record.props;
+    if (typeof props === "object" && props !== null) {
+      const title = (props as Record<string, unknown>).title;
+      if (typeof title === "string") {
+        return title;
+      }
+    }
+    return "";
+  }
+  if (record.type === "dateMention") {
+    const props = record.props;
+    if (typeof props === "object" && props !== null) {
+      const recordProps = props as Record<string, unknown>;
+      const label = recordProps.label;
+      if (typeof label === "string" && label.length > 0) {
+        return label;
+      }
+      const date = recordProps.date;
+      if (typeof date === "string") {
+        return date;
+      }
+    }
+    return "";
+  }
   if (Array.isArray(record.rows)) {
     return record.rows
       .map((row) => {
@@ -58,6 +83,43 @@ function contentText(content: unknown): string {
     return contentText(record.content);
   }
   return "";
+}
+
+function propsText(type: string, props: unknown): string {
+  if (typeof props !== "object" || props === null || Array.isArray(props)) {
+    return "";
+  }
+  const record = props as Record<string, unknown>;
+  const text = (value: unknown): string => (typeof value === "string" ? value : "");
+  const labels = (value: unknown): string[] => {
+    const raw = text(value);
+    if (raw.length === 0) {
+      return [];
+    }
+    return raw
+      .split(/\r?\n/)
+      .map((label) => label.trim())
+      .filter((label) => label.length > 0);
+  };
+  switch (type) {
+    case "childPage": {
+      const title = text(record.title);
+      return title.trim().length > 0 ? title : "";
+    }
+    case "breadcrumb":
+      return labels(record.items).join(" / ");
+    case "tableOfContents":
+      return labels(record.items).join(" ");
+    case "bookmark": {
+      const title = text(record.title).trim();
+      const url = text(record.url).trim();
+      return [title, url].filter((part) => part.length > 0).join(" ");
+    }
+    case "embed":
+      return text(record.url);
+    default:
+      return "";
+  }
 }
 
 function flatten(blocks: EditorBlock[]): ProjectedBlock[] {
@@ -78,7 +140,7 @@ function flatten(blocks: EditorBlock[]): ProjectedBlock[] {
           props,
           content,
         },
-        plainText: sanitizeText(contentText(content)),
+        plainText: sanitizeText(contentText(content) + propsText(block.type, block.props)),
         hasChildren: children.length > 0,
       });
       walk(children as EditorBlock[], block.id);

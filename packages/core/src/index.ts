@@ -74,6 +74,7 @@ export {
 export type {
   CreatePageInput,
   MovePageTarget,
+  PageFavoriteState,
   PageJsonValue,
   PageParentType,
   PageSummary,
@@ -86,11 +87,14 @@ export type {
 export {
   createPage,
   deletePagePermanently,
+  duplicatePage,
   getPageTree,
+  listFavorites,
   listTrash,
   movePage,
   readPage,
   restorePage,
+  setFavorite,
   titleFromPlainText,
   titlePlainText,
   trashPage,

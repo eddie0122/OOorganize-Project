@@ -18,6 +18,12 @@ interface EditorWindow extends Window {
 }
 
 const UUID_V4_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const MOD = process.platform === "darwin" ? "Meta" : "Control";
+const SELECT_ALL = `${MOD}+a`;
+const COPY = `${MOD}+c`;
+const PASTE = `${MOD}+v`;
+const UNDO = `${MOD}+z`;
+const REDO = `${MOD}+Shift+z`;
 
 let runtimeErrors: string[] = [];
 
@@ -187,11 +193,11 @@ test("copy and paste a block gives the pasted block a new id", async ({ page, co
   expect(before).toHaveLength(1);
   const originalId = before[0]!.id;
 
-  await page.keyboard.press("Control+a");
-  await page.keyboard.press("Control+a");
-  await page.keyboard.press("Control+c");
+  await page.keyboard.press(SELECT_ALL);
+  await page.keyboard.press(SELECT_ALL);
+  await page.keyboard.press(COPY);
   await page.keyboard.press("End");
-  await page.keyboard.press("Control+v");
+  await page.keyboard.press(PASTE);
 
   await expect.poll(async () => (await getDocument(page)).length).toBe(2);
   const after = await getDocument(page);
@@ -307,7 +313,7 @@ test("column slash item keeps the children of an empty block", async ({ page }) 
   await page.keyboard.type("precious child");
 
   await page.getByText("x", { exact: true }).click();
-  await page.keyboard.press("Control+a");
+  await page.keyboard.press(SELECT_ALL);
   await page.keyboard.press("Backspace");
   await page.keyboard.type("/column");
   const menu = page.locator("#bn-suggestion-menu");
@@ -335,7 +341,7 @@ test("deleting one column leaves the other column's text as normal blocks", asyn
 
   const columns = page.locator(".oo-column");
   await columns.first().locator(".bn-inline-content").click();
-  await page.keyboard.press("Control+a");
+  await page.keyboard.press(SELECT_ALL);
   await page.keyboard.press("Backspace");
   await expect(page.locator(".oo-column-list")).toBeVisible();
   expect((await getDocument(page))[0]!.children[0]!.children[0]!.content).toEqual([]);
@@ -483,14 +489,14 @@ test("undo after inserting columns restores the previous document and redo bring
   const columnListId = inserted.find((block) => block.type === "columnList")?.id;
   expect(columnListId).toBeDefined();
 
-  await page.keyboard.press("Control+z");
+  await page.keyboard.press(UNDO);
   await expect(page.locator(".oo-column-list")).toHaveCount(0);
   const undone = await getDocument(page);
   expect(undone).toHaveLength(1);
   expect(undone[0]!.type).toBe("paragraph");
   expect(inlineText(undone[0]!)).toBe("");
 
-  await page.keyboard.press("Control+Shift+z");
+  await page.keyboard.press(REDO);
   await expect(page.locator(".oo-column-list")).toBeVisible();
   const redone = await getDocument(page);
   expect(redone.find((block) => block.type === "columnList")?.id).toBe(columnListId);

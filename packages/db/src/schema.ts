@@ -8,6 +8,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -218,5 +219,23 @@ export const files = pgTable(
     index("files_workspace_page_idx").on(table.workspaceId, table.pageId),
     index("files_created_by_idx").on(table.createdBy),
     check("files_size_bytes_check", sql`${table.sizeBytes} >= 0`),
+  ],
+);
+
+export const pageFavorites = pgTable(
+  "page_favorites",
+  {
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    pageId: uuid("page_id")
+      .notNull()
+      .references(() => pages.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.pageId] }),
+    index("page_favorites_page_id_idx").on(table.pageId),
+    index("page_favorites_user_created_idx").on(table.userId, table.createdAt),
   ],
 );

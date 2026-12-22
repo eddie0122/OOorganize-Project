@@ -1,11 +1,19 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fractionalIndexBetween, newId } from "@ooorganize/core";
-import { blocks, documents, files, pages, workspaces } from "@ooorganize/db/schema";
-import { type PageEvent, SESSION_COOKIE_NAME } from "@ooorganize/server";
+import { blocks, documents, files, pageFavorites, pages, workspaces } from "@ooorganize/db/schema";
+import {
+  blocksToYDoc,
+  type EditorBlock,
+  type EditorPartialBlock,
+  projectBlocks,
+  yDocToBlocks,
+} from "@ooorganize/editor";
+import { type PageEvent, SESSION_COOKIE_NAME, saveDocument } from "@ooorganize/server";
 import { eq } from "drizzle-orm";
 import type { InjectOptions } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
+import * as Y from "yjs";
 import type { AppFixture, AppFixtureOptions } from "./helpers.js";
 import { createAppFixture, INDEX_HTML, UUID_V4_PATTERN } from "./helpers.js";
 
@@ -374,6 +382,18 @@ async function postTrash(fixture: AppFixture, token: string, pageId: string): Pr
   });
 }
 
+async function postDuplicate(
+  fixture: AppFixture,
+  token: string,
+  pageId: string,
+): Promise<ApiResponse> {
+  return fixture.app.inject({
+    method: "POST",
+    url: `/api/pages/${pageId}/duplicate`,
+    headers: authHeaders(token),
+  });
+}
+
 async function postRestore(
   fixture: AppFixture,
   token: string,
@@ -404,6 +424,35 @@ async function getTrashList(fixture: AppFixture, token: string): Promise<ApiResp
     url: "/api/pages/trash",
     headers: cookieHeader(token),
   });
+}
+
+async function getFavoritesList(fixture: AppFixture, token: string): Promise<ApiResponse> {
+  return fixture.app.inject({
+    method: "GET",
+    url: "/api/pages/favorites",
+    headers: cookieHeader(token),
+  });
+}
+
+async function postFavorite(
+  fixture: AppFixture,
+  token: string,
+  pageId: string,
+  payload: unknown,
+  headers: Record<string, string> = authHeaders(token),
+): Promise<ApiResponse> {
+  return fixture.app.inject({
+    method: "POST",
+    url: `/api/pages/${pageId}/favorite`,
+    headers,
+    ...(payload === undefined ? {} : { payload: payload as InjectPayload }),
+  });
+}
+
+async function favoriteRows(
+  fixture: AppFixture,
+): Promise<Array<typeof pageFavorites.$inferSelect>> {
+  return fixture.database.db.select().from(pageFavorites);
 }
 
 async function uploadFileForPage(
@@ -447,6 +496,48 @@ function expectMetadataPreserved(page: PageResponse, original: PageResponse): vo
   expect(page.properties).toEqual(original.properties);
   expect(page.createdBy).toBe(original.createdBy);
   expect(page.createdAt).toBe(original.createdAt);
+}
+
+function duplicateBlockId(value: number): string {
+  return `00000000-0000-4000-8000-${String(value).padStart(12, "0")}`;
+}
+
+function decodeBlocks(state: Uint8Array): EditorBlock[] {
+  const doc = new Y.Doc();
+  try {
+    Y.applyUpdate(doc, state);
+    return yDocToBlocks(doc);
+  } finally {
+    doc.destroy();
+  }
+}
+
+function projectState(state: Uint8Array): ReturnType<typeof projectBlocks> {
+  const doc = new Y.Doc();
+  try {
+    Y.applyUpdate(doc, state);
+    return projectBlocks(doc);
+  } finally {
+    doc.destroy();
+  }
+}
+
+function blockStructure(blocks: readonly EditorBlock[]): unknown[] {
+  return blocks.map((block) => ({
+    type: block.type,
+    props: block.props,
+    content: block.content,
+    children: blockStructure((block.children ?? []) as EditorBlock[]),
+  }));
+}
+
+function blockIds(blocks: readonly EditorBlock[]): string[] {
+  const ids: string[] = [];
+  for (const block of blocks) {
+    ids.push(block.id);
+    ids.push(...blockIds((block.children ?? []) as EditorBlock[]));
+  }
+  return ids;
 }
 
 describe("page routes", () => {
@@ -2063,6 +2154,631 @@ describe("page routes", () => {
     const deleteBody = deleteResponse.json() as { deletedPageIds: string[] };
     expect(deleteBody.deletedPageIds).toEqual([root.id, child.id]);
     expect(await selectPageRow(fixture, child.id)).toBeUndefined();
+    unsubscribe();
+  }, 30_000);
+
+  it("requires authentication for GET favorites and POST favorite and writes nothing", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const page = (await createPageViaApi(fixture, owner.token, { title: "Fav" })).page;
+
+    const anonList = await fixture.app.inject({
+      method: "GET",
+      url: "/api/pages/favorites",
+      headers: {},
+    });
+    expectError(anonList, 401, "unauthorized", "Authentication required.");
+
+    const anonPost = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${page.id}/favorite`,
+      headers: originHeaders(),
+      payload: { favorite: true } as InjectPayload,
+    });
+    expectError(anonPost, 401, "unauthorized", "Authentication required.");
+
+    const anonBadBody = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${page.id}/favorite`,
+      headers: originHeaders(),
+      payload: { favorite: "yes" } as InjectPayload,
+    });
+    expectError(anonBadBody, 401, "unauthorized", "Authentication required.");
+
+    const crossOrigin = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${page.id}/favorite`,
+      headers: { host: HOST, origin: "https://evil.example" },
+      payload: { favorite: true } as InjectPayload,
+    });
+    expectError(crossOrigin, 403, "restricted_resource", "Cross-origin request denied.");
+
+    expect(await favoriteRows(fixture)).toEqual([]);
+  }, 30_000);
+
+  it("favorites idempotently, lists newest first with canonical summaries and publishes no SSE event", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const first = (await createPageViaApi(fixture, owner.token, { title: "First" })).page;
+    const second = (await createPageViaApi(fixture, owner.token, { title: "Second" })).page;
+
+    const events: PageEvent[] = [];
+    const unsubscribe = fixture.app.metadataBroadcaster.subscribe(
+      owner.workspaceId,
+      { userId: owner.userId, workspaceId: owner.workspaceId, role: "owner" },
+      (event) => {
+        events.push(event);
+      },
+    );
+
+    const initial = await getFavoritesList(fixture, owner.token);
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json()).toEqual({ pages: [] });
+
+    const firstFavorite = await postFavorite(fixture, owner.token, first.id, { favorite: true });
+    expect(firstFavorite.statusCode).toBe(200);
+    expect(firstFavorite.json()).toEqual({ pageId: first.id, favorite: true });
+    expectNoSecrets(firstFavorite, [owner.token, OWNER_PASSWORD]);
+
+    const repeated = await postFavorite(fixture, owner.token, first.id, { favorite: true });
+    expect(repeated.statusCode).toBe(200);
+    expect(repeated.json()).toEqual({ pageId: first.id, favorite: true });
+    expect(await favoriteRows(fixture)).toHaveLength(1);
+
+    await delay();
+    const secondFavorite = await postFavorite(fixture, owner.token, second.id, {
+      favorite: true,
+    });
+    expect(secondFavorite.statusCode).toBe(200);
+    expect(secondFavorite.json()).toEqual({ pageId: second.id, favorite: true });
+    expect(await favoriteRows(fixture)).toHaveLength(2);
+
+    const listed = await getFavoritesList(fixture, owner.token);
+    expect(listed.statusCode).toBe(200);
+    const body = listed.json() as { pages: PageResponse[] };
+    expect(Object.keys(body)).toEqual(["pages"]);
+    expect(body.pages.map((item) => item.id)).toEqual([second.id, first.id]);
+    for (const item of body.pages) {
+      expect(Object.keys(item).sort()).toEqual(SORTED_PAGE_SUMMARY_KEYS);
+    }
+    expectNoSecrets(listed, [owner.token, OWNER_PASSWORD, "storageKey", "page_favorites"]);
+
+    const removed = await postFavorite(fixture, owner.token, first.id, { favorite: false });
+    expect(removed.statusCode).toBe(200);
+    expect(removed.json()).toEqual({ pageId: first.id, favorite: false });
+    expect((await favoriteRows(fixture)).map((row) => row.pageId)).toEqual([second.id]);
+
+    const removedAgain = await postFavorite(fixture, owner.token, first.id, { favorite: false });
+    expect(removedAgain.statusCode).toBe(200);
+    expect(removedAgain.json()).toEqual({ pageId: first.id, favorite: false });
+
+    const removeLast = await postFavorite(fixture, owner.token, second.id, { favorite: false });
+    expect(removeLast.statusCode).toBe(200);
+    expect((await getFavoritesList(fixture, owner.token)).json()).toEqual({ pages: [] });
+
+    expect(events).toEqual([]);
+    unsubscribe();
+  }, 30_000);
+
+  it("isolates favorites per user and lets members favorite active pages", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const member = await createMember(fixture, owner.token);
+    const ownerPage = (await createPageViaApi(fixture, owner.token, { title: "Owner page" })).page;
+    const memberPage = (await createPageViaApi(fixture, member.token, { title: "Member page" }))
+      .page;
+
+    expect(
+      (await postFavorite(fixture, owner.token, ownerPage.id, { favorite: true })).statusCode,
+    ).toBe(200);
+    const memberFavorite = await postFavorite(fixture, member.token, memberPage.id, {
+      favorite: true,
+    });
+    expect(memberFavorite.statusCode).toBe(200);
+    expect(memberFavorite.json()).toEqual({ pageId: memberPage.id, favorite: true });
+
+    const ownerList = await getFavoritesList(fixture, owner.token);
+    expect((ownerList.json() as { pages: PageResponse[] }).pages.map((item) => item.id)).toEqual([
+      ownerPage.id,
+    ]);
+    const memberList = await getFavoritesList(fixture, member.token);
+    expect((memberList.json() as { pages: PageResponse[] }).pages.map((item) => item.id)).toEqual([
+      memberPage.id,
+    ]);
+
+    const memberUnfavorite = await postFavorite(fixture, member.token, memberPage.id, {
+      favorite: false,
+    });
+    expect(memberUnfavorite.statusCode).toBe(200);
+    expect(memberUnfavorite.json()).toEqual({ pageId: memberPage.id, favorite: false });
+    expect((await getFavoritesList(fixture, member.token)).json()).toEqual({ pages: [] });
+    expect((await favoriteRows(fixture)).map((row) => row.userId)).toEqual([owner.userId]);
+  }, 30_000);
+
+  it("hides trashed favorites, restores them and enforces trash permissions per role", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const member = await createMember(fixture, owner.token);
+    const active = (await createPageViaApi(fixture, owner.token, { title: "Active" })).page;
+    const trashed = (await createPageViaApi(fixture, owner.token, { title: "Trashed" })).page;
+
+    expect(
+      (await postFavorite(fixture, owner.token, active.id, { favorite: true })).statusCode,
+    ).toBe(200);
+    expect(
+      (await postFavorite(fixture, member.token, active.id, { favorite: true })).statusCode,
+    ).toBe(200);
+
+    const trashResponse = await postTrash(fixture, owner.token, active.id);
+    expect(trashResponse.statusCode).toBe(200);
+    for (const token of [owner.token, member.token]) {
+      expect((await getFavoritesList(fixture, token)).json()).toEqual({ pages: [] });
+    }
+
+    const restoreResponse = await postRestore(fixture, owner.token, active.id);
+    expect(restoreResponse.statusCode).toBe(200);
+    for (const token of [owner.token, member.token]) {
+      const listed = await getFavoritesList(fixture, token);
+      expect((listed.json() as { pages: PageResponse[] }).pages.map((item) => item.id)).toEqual([
+        active.id,
+      ]);
+    }
+
+    await postTrash(fixture, owner.token, trashed.id);
+    const rowsBefore = (await favoriteRows(fixture)).length;
+    const memberFavoriteTrashed = await postFavorite(fixture, member.token, trashed.id, {
+      favorite: true,
+    });
+    expectError(
+      memberFavoriteTrashed,
+      403,
+      "restricted_resource",
+      "You do not have permission to perform this action.",
+    );
+    const memberUnfavoriteTrashed = await postFavorite(fixture, member.token, trashed.id, {
+      favorite: false,
+    });
+    expectError(
+      memberUnfavoriteTrashed,
+      403,
+      "restricted_resource",
+      "You do not have permission to perform this action.",
+    );
+    expect(await favoriteRows(fixture)).toHaveLength(rowsBefore);
+
+    const ownerFavoriteTrashed = await postFavorite(fixture, owner.token, trashed.id, {
+      favorite: true,
+    });
+    expect(ownerFavoriteTrashed.statusCode).toBe(200);
+    expect(ownerFavoriteTrashed.json()).toEqual({ pageId: trashed.id, favorite: true });
+    const ownerList = await getFavoritesList(fixture, owner.token);
+    expect(
+      (ownerList.json() as { pages: PageResponse[] }).pages.map((item) => item.id),
+    ).not.toContain(trashed.id);
+
+    const memberUnfavoriteOwnerTrashed = await postFavorite(fixture, member.token, trashed.id, {
+      favorite: false,
+    });
+    expectError(
+      memberUnfavoriteOwnerTrashed,
+      403,
+      "restricted_resource",
+      "You do not have permission to perform this action.",
+    );
+    expect(
+      (await favoriteRows(fixture)).some(
+        (row) => row.userId === owner.userId && row.pageId === trashed.id,
+      ),
+    ).toBe(true);
+  }, 30_000);
+
+  it("validates favorite bodies, enforces origin and maps not-found and cross-workspace errors", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const page = (await createPageViaApi(fixture, owner.token, { title: "Favorite target" })).page;
+    const beforeRows = await favoriteRows(fixture);
+
+    const missingBody = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${page.id}/favorite`,
+      headers: authHeaders(owner.token),
+    });
+    expectError(missingBody, 400, "validation_error", "Invalid request body.");
+
+    const badPayloads: unknown[] = [
+      "[]",
+      '"text"',
+      "42",
+      "true",
+      "null",
+      JSON.stringify({ favorite: "yes" }),
+      JSON.stringify({ favorite: true, extra: 1 }),
+      JSON.stringify({}),
+      JSON.stringify({ favorite: null }),
+    ];
+    for (const payload of badPayloads) {
+      const response = await fixture.app.inject({
+        method: "POST",
+        url: `/api/pages/${page.id}/favorite`,
+        headers: { ...authHeaders(owner.token), "content-type": "application/json" },
+        payload: payload as string,
+      });
+      expectError(response, 400, "validation_error", "Invalid request body.");
+    }
+
+    const malformed = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${page.id}/favorite`,
+      headers: { ...authHeaders(owner.token), "content-type": "application/json" },
+      payload: '{"favorite":',
+    });
+    expectError(malformed, 400, "invalid_json", "The request body is not valid JSON.");
+    expect(malformed.body).not.toContain("SyntaxError");
+    expect(malformed.body).not.toContain("Unexpected");
+    expect(malformed.body).not.toContain("stack");
+
+    for (const headers of [
+      { host: HOST, origin: "https://evil.example" },
+      { host: HOST, origin: "http://localhost:9999" },
+      { host: HOST, origin: "null" },
+      { host: HOST, origin: "not a url" },
+    ]) {
+      const response = await postFavorite(
+        fixture,
+        owner.token,
+        page.id,
+        { favorite: true },
+        { ...headers, ...cookieHeader(owner.token) },
+      );
+      expectError(response, 403, "restricted_resource", "Cross-origin request denied.");
+    }
+
+    const matchingOrigin = await postFavorite(
+      fixture,
+      owner.token,
+      page.id,
+      { favorite: true },
+      { ...authHeaders(owner.token), "sec-fetch-site": "same-origin" },
+    );
+    expect(matchingOrigin.statusCode).toBe(200);
+    expect(matchingOrigin.json()).toEqual({ pageId: page.id, favorite: true });
+    await postFavorite(fixture, owner.token, page.id, { favorite: false });
+
+    const crossOriginGet = await fixture.app.inject({
+      method: "GET",
+      url: "/api/pages/favorites",
+      headers: {
+        host: HOST,
+        origin: "https://evil.example",
+        "sec-fetch-site": "cross-site",
+        ...cookieHeader(owner.token),
+      },
+    });
+    expect(crossOriginGet.statusCode).toBe(200);
+
+    for (const badId of ["not-a-uuid", "short", newId()]) {
+      const response = await postFavorite(fixture, owner.token, badId, { favorite: true });
+      expectError(response, 404, "object_not_found", "Page not found.");
+      expect(response.body).not.toContain("sqlstate");
+      expect(response.body).not.toContain("syntax error");
+    }
+
+    const other = await createOtherWorkspacePage(fixture);
+    const crossWorkspace = await postFavorite(fixture, owner.token, other.page.id, {
+      favorite: true,
+    });
+    expectError(crossWorkspace, 404, "object_not_found", "Page not found.");
+    expect(crossWorkspace.body).not.toContain(other.workspaceId);
+    expect(crossWorkspace.body).not.toContain("Secret cross page");
+    expect(await favoriteRows(fixture)).toHaveLength(beforeRows.length);
+  }, 30_000);
+
+  it("duplicates pages for owners and members with new ids, fresh block ids and an untouched source", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const member = await createMember(fixture, owner.token);
+    const created = (await createPageViaApi(fixture, owner.token, { title: "Original" })).page;
+    const patched = await patchPageViaApi(fixture, owner.token, created.id, {
+      title: "Source page",
+      icon: { type: "emoji", emoji: "📄" },
+      cover: { type: "file", fileId: "file-1", url: "/api/files/file-1" },
+      properties: { custom: "keep", nested: { list: [1, null, "x"] } },
+    });
+    expect(patched.statusCode).toBe(200);
+    const source = parsePage(patched);
+
+    const sourceBlocks: EditorPartialBlock[] = [
+      {
+        id: duplicateBlockId(1),
+        type: "callout",
+        props: { icon: "⚠️" },
+        content: "Remember this",
+        children: [
+          {
+            id: duplicateBlockId(2),
+            type: "paragraph",
+            props: {},
+            content: "child text",
+            children: [],
+          },
+        ],
+      },
+      {
+        id: duplicateBlockId(3),
+        type: "paragraph",
+        props: {},
+        content: "after",
+        children: [],
+      },
+    ];
+    const sourceDoc = blocksToYDoc(sourceBlocks);
+    try {
+      await saveDocument(fixture.database.db, source.id, sourceDoc);
+    } finally {
+      sourceDoc.destroy();
+    }
+
+    const sourceRowBefore = requireDefined(await selectPageRow(fixture, source.id), "source row");
+    const sourceDocRows = await fixture.database.db
+      .select()
+      .from(documents)
+      .where(eq(documents.pageId, source.id));
+    expect(sourceDocRows).toHaveLength(1);
+    const sourceDocBefore = requireDefined(sourceDocRows[0], "source document");
+    const sourceBlocksBefore = await fixture.database.db
+      .select()
+      .from(blocks)
+      .where(eq(blocks.pageId, source.id));
+    expect(sourceBlocksBefore).toHaveLength(3);
+    expect(blockIds(decodeBlocks(sourceDocBefore.state))).toEqual([
+      duplicateBlockId(1),
+      duplicateBlockId(2),
+      duplicateBlockId(3),
+    ]);
+
+    const ownerResponse = await postDuplicate(fixture, owner.token, source.id);
+    expect(ownerResponse.statusCode).toBe(201);
+    expectNoSecrets(ownerResponse, [owner.token, member.token, OWNER_PASSWORD, MEMBER_PASSWORD]);
+    const ownerCopy = parsePage(ownerResponse);
+    expect(Object.keys(ownerCopy).sort()).toEqual(SORTED_PAGE_SUMMARY_KEYS);
+    expect(ownerCopy.id).toMatch(UUID_V4_PATTERN);
+    expect(ownerCopy.id).not.toBe(source.id);
+    expect(ownerCopy.workspaceId).toBe(owner.workspaceId);
+    expect(ownerCopy.parentType).toBe("workspace");
+    expect(ownerCopy.parentId).toBeNull();
+    expect(ownerCopy.position > source.position).toBe(true);
+    expect(ownerCopy.title).toEqual(source.title);
+    expect(ownerCopy.icon).toEqual(source.icon);
+    expect(ownerCopy.cover).toEqual(source.cover);
+    expect(ownerCopy.properties).toEqual(source.properties);
+    expect(ownerCopy.inTrash).toBe(false);
+    expect(ownerCopy.trashedAt).toBeNull();
+    expect(ownerCopy.createdBy).toBe(owner.userId);
+    expect(ownerCopy.lastEditedBy).toBe(owner.userId);
+    expect(ownerCopy.createdAt).toBe(ownerCopy.lastEditedAt);
+
+    const memberResponse = await postDuplicate(fixture, member.token, source.id);
+    expect(memberResponse.statusCode).toBe(201);
+    expectNoSecrets(memberResponse, [owner.token, member.token, OWNER_PASSWORD, MEMBER_PASSWORD]);
+    const memberCopy = parsePage(memberResponse);
+    expect(memberCopy.id).not.toBe(source.id);
+    expect(memberCopy.id).not.toBe(ownerCopy.id);
+    expect(memberCopy.title).toEqual(source.title);
+    expect(memberCopy.icon).toEqual(source.icon);
+    expect(memberCopy.cover).toEqual(source.cover);
+    expect(memberCopy.properties).toEqual(source.properties);
+    expect(memberCopy.createdBy).toBe(member.userId);
+    expect(memberCopy.lastEditedBy).toBe(member.userId);
+
+    expect(await selectPageRow(fixture, source.id)).toEqual(sourceRowBefore);
+    expect(
+      await fixture.database.db.select().from(documents).where(eq(documents.pageId, source.id)),
+    ).toEqual([sourceDocBefore]);
+    expect(
+      await fixture.database.db.select().from(blocks).where(eq(blocks.pageId, source.id)),
+    ).toEqual(sourceBlocksBefore);
+
+    const sourceDecoded = decodeBlocks(sourceDocBefore.state);
+    const sourceIds = blockIds(sourceDecoded);
+    for (const [copy, actor] of [
+      [ownerCopy, owner],
+      [memberCopy, member],
+    ] as const) {
+      const docRows = await fixture.database.db
+        .select()
+        .from(documents)
+        .where(eq(documents.pageId, copy.id));
+      expect(docRows).toHaveLength(1);
+      const copyDoc = requireDefined(docRows[0], "duplicated document");
+      expect(Buffer.from(copyDoc.state).equals(Buffer.from(sourceDocBefore.state))).toBe(false);
+      const decodedCopy = decodeBlocks(copyDoc.state);
+      expect(blockStructure(decodedCopy)).toEqual(blockStructure(sourceDecoded));
+      const copiedIds = blockIds(decodedCopy);
+      expect(copiedIds).toHaveLength(sourceIds.length);
+      expect(new Set(copiedIds).size).toBe(copiedIds.length);
+      for (const id of copiedIds) {
+        expect(id).toMatch(UUID_V4_PATTERN);
+        expect(sourceIds).not.toContain(id);
+      }
+
+      const copyBlocks = await fixture.database.db
+        .select()
+        .from(blocks)
+        .where(eq(blocks.pageId, copy.id));
+      expect(copyBlocks).toHaveLength(3);
+      const storedProjection = copyBlocks
+        .map((row) => ({
+          id: row.id,
+          parentBlockId: row.parentBlockId,
+          position: row.position,
+          type: row.type,
+          data: row.data,
+          plainText: row.plainText,
+          hasChildren: row.hasChildren,
+        }))
+        .sort((left, right) => left.id.localeCompare(right.id));
+      const projectedDocument = projectState(copyDoc.state)
+        .map((row) => ({
+          id: row.id,
+          parentBlockId: row.parentBlockId,
+          position: row.position,
+          type: row.type,
+          data: row.data,
+          plainText: row.plainText,
+          hasChildren: row.hasChildren,
+        }))
+        .sort((left, right) => left.id.localeCompare(right.id));
+      expect(storedProjection).toEqual(projectedDocument);
+      expect(copyBlocks.map((row) => row.id).sort()).toEqual([...copiedIds].sort());
+      for (const row of copyBlocks) {
+        expect(row.createdBy).toBe(actor.userId);
+        expect(row.lastEditedBy).toBe(actor.userId);
+        expect(row.createdAt.toISOString()).toBe(copy.createdAt);
+        expect(row.lastEditedAt.toISOString()).toBe(copy.createdAt);
+      }
+    }
+  }, 30_000);
+
+  it("keeps nested parents and orders duplicated pages immediately after the source in the tree", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const member = await createMember(fixture, owner.token);
+    const root1 = (await createPageViaApi(fixture, owner.token, { title: "Root one" })).page;
+    const root2 = (await createPageViaApi(fixture, owner.token, { title: "Root two" })).page;
+    const child1 = (
+      await createPageViaApi(fixture, owner.token, {
+        parentType: "page",
+        parentId: root1.id,
+        title: "Child one",
+      })
+    ).page;
+    const child2 = (
+      await createPageViaApi(fixture, owner.token, {
+        parentType: "page",
+        parentId: root1.id,
+        title: "Child two",
+      })
+    ).page;
+
+    const childResponse = await postDuplicate(fixture, member.token, child1.id);
+    expect(childResponse.statusCode).toBe(201);
+    const childCopy = parsePage(childResponse);
+    expect(childCopy.parentType).toBe("page");
+    expect(childCopy.parentId).toBe(root1.id);
+    expect(child1.position < childCopy.position).toBe(true);
+    expect(childCopy.position < child2.position).toBe(true);
+
+    const rootResponse = await postDuplicate(fixture, owner.token, root1.id);
+    expect(rootResponse.statusCode).toBe(201);
+    const rootCopy = parsePage(rootResponse);
+    expect(rootCopy.parentType).toBe("workspace");
+    expect(rootCopy.parentId).toBeNull();
+    expect(root1.position < rootCopy.position).toBe(true);
+    expect(rootCopy.position < root2.position).toBe(true);
+
+    const tree = parseTree(await getTree(fixture, owner.token));
+    expect(tree.map((node) => node.id)).toEqual([root1.id, rootCopy.id, root2.id]);
+    const rootNode = requireDefined(tree[0], "root node");
+    expect(rootNode.children.map((node) => node.id)).toEqual([child1.id, childCopy.id, child2.id]);
+  }, 30_000);
+
+  it("enforces auth and origin, maps trashed and missing errors and publishes page.created only on success", async () => {
+    fixture = await createAuthFixture();
+    const owner = await createOwner(fixture);
+    const member = await createMember(fixture, owner.token);
+    const active = (await createPageViaApi(fixture, owner.token, { title: "Active" })).page;
+    const trashed = (await createPageViaApi(fixture, owner.token, { title: "Trashed" })).page;
+    const trashResponse = await postTrash(fixture, owner.token, trashed.id);
+    expect(trashResponse.statusCode).toBe(200);
+    const other = await createOtherWorkspacePage(fixture);
+
+    const events: PageEvent[] = [];
+    const unsubscribe = fixture.app.metadataBroadcaster.subscribe(
+      owner.workspaceId,
+      { userId: owner.userId, workspaceId: owner.workspaceId, role: "owner" },
+      (event) => {
+        events.push(event);
+      },
+    );
+
+    const rowsBeforeFailures = await pageRows(fixture);
+    const anonymous = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${active.id}/duplicate`,
+      headers: originHeaders(),
+    });
+    expectError(anonymous, 401, "unauthorized", "Authentication required.");
+
+    const crossOrigin = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${active.id}/duplicate`,
+      headers: {
+        host: HOST,
+        origin: "https://evil.example",
+        ...cookieHeader(owner.token),
+      },
+    });
+    expectError(crossOrigin, 403, "restricted_resource", "Cross-origin request denied.");
+
+    const crossWorkspace = await postDuplicate(fixture, owner.token, other.page.id);
+    expectError(crossWorkspace, 404, "object_not_found", "Page not found.");
+    expect(crossWorkspace.body).not.toContain(other.workspaceId);
+    expect(crossWorkspace.body).not.toContain("Secret cross page");
+    expectNoSecrets(crossWorkspace, [owner.token, member.token, OWNER_PASSWORD, MEMBER_PASSWORD]);
+
+    for (const badId of [newId(), "not-a-uuid"]) {
+      const missing = await postDuplicate(fixture, owner.token, badId);
+      expectError(missing, 404, "object_not_found", "Page not found.");
+    }
+
+    const trashedResponse = await postDuplicate(fixture, owner.token, trashed.id);
+    expectError(trashedResponse, 400, "validation_error", "Trashed pages cannot be duplicated.");
+    expect(events).toEqual([]);
+    expect(await pageRows(fixture)).toHaveLength(rowsBeforeFailures.length);
+
+    const success = await fixture.app.inject({
+      method: "POST",
+      url: `/api/pages/${active.id}/duplicate`,
+      headers: { ...authHeaders(owner.token), "sec-fetch-site": "same-origin" },
+    });
+    expect(success.statusCode).toBe(201);
+    expectNoSecrets(success, [owner.token, member.token, OWNER_PASSWORD, MEMBER_PASSWORD]);
+    const copy = parsePage(success);
+    expect(copy.id).toMatch(UUID_V4_PATTERN);
+    expect(copy.id).not.toBe(active.id);
+    expect(copy.createdBy).toBe(owner.userId);
+    expect(copy.lastEditedBy).toBe(owner.userId);
+    expect(events).toHaveLength(1);
+    const event = requireDefined(events[0], "duplicate event");
+    expect(event.type).toBe("page.created");
+    expect(Object.keys(event.page).sort()).toEqual(SORTED_PAGE_SUMMARY_KEYS);
+    expect(event.page.id).toBe(copy.id);
+    expect(event.page.workspaceId).toBe(copy.workspaceId);
+    expect(event.page.parentType).toBe(copy.parentType);
+    expect(event.page.parentId).toBe(copy.parentId);
+    expect(event.page.position).toBe(copy.position);
+    expect(event.page.title).toEqual(copy.title);
+    expect(event.page.icon).toEqual(copy.icon);
+    expect(event.page.cover).toEqual(copy.cover);
+    expect(event.page.properties).toEqual(copy.properties);
+    expect(event.page.inTrash).toBe(false);
+    expect(event.page.trashedAt).toBeNull();
+    expect(event.page.createdBy).toBe(owner.userId);
+    expect(event.page.lastEditedBy).toBe(owner.userId);
+    const eventJson = JSON.stringify(event);
+    for (const secret of [owner.token, member.token, OWNER_PASSWORD, MEMBER_PASSWORD]) {
+      expect(eventJson).not.toContain(secret);
+    }
+    expect(eventJson).not.toContain("state");
+
+    const failureAfterSuccess = await postDuplicate(fixture, owner.token, trashed.id);
+    expectError(
+      failureAfterSuccess,
+      400,
+      "validation_error",
+      "Trashed pages cannot be duplicated.",
+    );
+    expect(events).toHaveLength(1);
     unsubscribe();
   }, 30_000);
 });

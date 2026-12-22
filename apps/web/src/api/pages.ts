@@ -46,6 +46,11 @@ export interface DeletePageResult {
   readonly deletedFileIds: string[];
 }
 
+export interface FavoriteState {
+  readonly pageId: string;
+  readonly favorite: boolean;
+}
+
 export interface CreatePageInput {
   readonly parentType?: "workspace" | "page";
   readonly parentId?: string | null;
@@ -419,6 +424,47 @@ export async function listTrash(signal?: AbortSignal): Promise<PageSummary[]> {
     pages.push(parsed);
   }
   return pages;
+}
+
+/** `GET /api/pages/favorites` — the signed-in user's active favorite pages. */
+export async function listFavorites(signal?: AbortSignal): Promise<PageSummary[]> {
+  const response = await sendRequest("/api/pages/favorites", withSignal({ method: "GET" }, signal));
+  if (!response.ok) throw await httpErrorFromResponse(response);
+  const json = await readJson(response);
+  if (!json.ok || !isRecord(json.body) || !Array.isArray(json.body.pages)) {
+    throw invalidResponse(response.status);
+  }
+  const pages: PageSummary[] = [];
+  for (const entry of json.body.pages) {
+    const parsed = parsePageSummary(entry);
+    if (parsed === null) throw invalidResponse(response.status);
+    pages.push(parsed);
+  }
+  return pages;
+}
+
+/** `POST /api/pages/:pageId/favorite` — idempotently adds or removes a favorite. */
+export async function setFavorite(
+  pageId: string,
+  favorite: boolean,
+  signal?: AbortSignal,
+): Promise<FavoriteState> {
+  const response = await sendRequest(
+    `/api/pages/${encodeURIComponent(pageId)}/favorite`,
+    withSignal({ method: "POST", body: { favorite } }, signal),
+  );
+  if (!response.ok) throw await httpErrorFromResponse(response);
+  const json = await readJson(response);
+  if (
+    !json.ok ||
+    !isRecord(json.body) ||
+    typeof json.body.pageId !== "string" ||
+    json.body.pageId !== pageId ||
+    typeof json.body.favorite !== "boolean"
+  ) {
+    throw invalidResponse(response.status);
+  }
+  return { pageId: json.body.pageId, favorite: json.body.favorite };
 }
 
 /** `POST /api/pages/:pageId/trash` — moves a page and its active descendants to trash. */

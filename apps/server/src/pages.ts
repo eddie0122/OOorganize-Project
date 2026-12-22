@@ -2,8 +2,10 @@ import {
   type CreatePageInput,
   createPage,
   deletePagePermanently,
+  duplicatePage,
   type FileStorage,
   getPageTree,
+  listFavorites,
   listTrash,
   type MovePageTarget,
   movePage,
@@ -14,6 +16,7 @@ import {
   PageValidationError,
   readPage,
   restorePage,
+  setFavorite,
   trashPage,
   updatePage,
 } from "@ooorganize/core";
@@ -55,6 +58,8 @@ const moveBodySchema = z
     beforeId: z.string().optional(),
   })
   .strict();
+
+const favoriteBodySchema = z.object({ favorite: z.boolean() }).strict();
 
 type CreateBody = z.infer<typeof createBodySchema>;
 type UpdateBody = z.infer<typeof updateBodySchema>;
@@ -169,6 +174,12 @@ export function registerPageRoutes(
     return { pages };
   });
 
+  app.get("/api/pages/favorites", async (request) => {
+    const { actor } = requireAuth(request);
+    const pages = await withPageErrors(() => listFavorites(database, actor));
+    return { pages };
+  });
+
   app.get<{ Params: { pageId: string } }>("/api/pages/:pageId", async (request) => {
     const { actor } = requireAuth(request);
     const { pageId } = request.params;
@@ -208,6 +219,30 @@ export function registerPageRoutes(
       const page = await withPageErrors(() => movePage(database, actor, pageId, target));
       events.publish(actor.workspaceId, { type: "page.moved", page });
       return { page };
+    },
+  );
+
+  app.post<{ Params: { pageId: string } }>(
+    "/api/pages/:pageId/duplicate",
+    { onRequest: sameOriginGuard },
+    async (request, reply) => {
+      const { actor } = requireAuth(request);
+      const { pageId } = request.params;
+      const page = await withPageErrors(() => duplicatePage(database, actor, pageId));
+      events.publish(actor.workspaceId, { type: "page.created", page });
+      reply.code(201);
+      return { page };
+    },
+  );
+
+  app.post<{ Params: { pageId: string } }>(
+    "/api/pages/:pageId/favorite",
+    { onRequest: sameOriginGuard },
+    async (request) => {
+      const { actor } = requireAuth(request);
+      const { pageId } = request.params;
+      const body = parseBody(favoriteBodySchema, request.body);
+      return withPageErrors(() => setFavorite(database, actor, pageId, body.favorite));
     },
   );
 
