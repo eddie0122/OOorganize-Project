@@ -1,5 +1,12 @@
-import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link, useParams } from "react-router";
+import { FileApiError, fileUrl, uploadFileForPage } from "../api/files.js";
 import {
   deletePagePermanently,
   getPage,
@@ -14,6 +21,14 @@ import {
 import { useOptionalAuth } from "../auth/AuthProvider.js";
 import { editorUserFromAuth, ProductionEditor } from "../live/ProductionEditor.js";
 import styles from "./PagePage.module.css";
+import {
+  mergePageOptions,
+  type PageFont,
+  type PageOptionsPatch,
+  pageCoverUrl,
+  pageIconEmoji,
+  readPageOptions,
+} from "./pageOptions.js";
 
 type LoadState =
   | { readonly status: "loading"; readonly pageId: string }
@@ -30,6 +45,20 @@ const LOAD_FALLBACK_MESSAGE = "Could not load this page. Please try again.";
 const SAVE_FALLBACK_MESSAGE = "Could not save the title. Please try again.";
 const RESTORE_FALLBACK_MESSAGE = "Could not restore this page. Please try again.";
 const DELETE_FALLBACK_MESSAGE = "Could not delete this page. Please try again.";
+const METADATA_FALLBACK_MESSAGE = "Could not update page options. Please try again.";
+const COVER_FALLBACK_MESSAGE = "Could not upload the cover. Please try again.";
+const ICON_INVALID_MESSAGE = "Enter a valid emoji of 1 to 32 characters.";
+const COVER_TYPE_MESSAGE = "Choose an image file for the cover.";
+
+function metadataErrorMessage(caught: unknown, fallback: string): string {
+  if (caught instanceof PageApiError || caught instanceof FileApiError) return caught.message;
+  return fallback;
+}
+
+function parsePageFont(value: string): PageFont | null {
+  if (value === "default" || value === "serif" || value === "mono") return value;
+  return null;
+}
 
 /**
  * The production page route shell: loads authenticated page metadata through
@@ -56,6 +85,11 @@ export function PagePage() {
   const [actionPending, setActionPending] = useState<TrashAction>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [iconDraft, setIconDraft] = useState("");
+  const [optionsPending, setOptionsPending] = useState(false);
+  const [coverUploading, setCoverUploading] = useState(false);
+  const [optionsError, setOptionsError] = useState<string | null>(null);
 
   const draftRef = useRef("");
   const savedTitleRef = useRef("");
@@ -66,6 +100,9 @@ export function PagePage() {
   const savingRef = useRef(false);
   const saveControllerRef = useRef<AbortController | null>(null);
   const actionControllerRef = useRef<AbortController | null>(null);
+  const metaControllerRef = useRef<AbortController | null>(null);
+  const optionsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const optionsPanelRef = useRef<HTMLDivElement | null>(null);
   const queuedSaveRef = useRef(false);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: attempt is a retry trigger
@@ -80,6 +117,8 @@ export function PagePage() {
     saveControllerRef.current = null;
     actionControllerRef.current?.abort();
     actionControllerRef.current = null;
+    metaControllerRef.current?.abort();
+    metaControllerRef.current = null;
     savingRef.current = false;
     queuedSaveRef.current = false;
     savedTitleRef.current = "";
@@ -93,6 +132,11 @@ export function PagePage() {
     setActionPending(null);
     setActionError(null);
     setConfirmDelete(false);
+    setMenuOpen(false);
+    setIconDraft("");
+    setOptionsPending(false);
+    setCoverUploading(false);
+    setOptionsError(null);
 
     getPage(pageId, controller.signal)
       .then((page) => {
@@ -127,6 +171,8 @@ export function PagePage() {
       saveControllerRef.current = null;
       actionControllerRef.current?.abort();
       actionControllerRef.current = null;
+      metaControllerRef.current?.abort();
+      metaControllerRef.current = null;
       savingRef.current = false;
       queuedSaveRef.current = false;
     };
@@ -211,6 +257,30 @@ export function PagePage() {
     };
   }, [pageId]);
 
+  // Page options close on Escape or an outside mousedown while the panel is open.
+  useEffect(() => {
+    if (!menuOpen) return;
+    function handleDocumentKeyDown(event: KeyboardEvent): void {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setMenuOpen(false);
+    }
+    function handleDocumentMouseDown(event: MouseEvent): void {
+      const target = event.target;
+      if (target instanceof Node) {
+        if (optionsPanelRef.current?.contains(target)) return;
+        if (optionsButtonRef.current?.contains(target)) return;
+      }
+      setMenuOpen(false);
+    }
+    document.addEventListener("keydown", handleDocumentKeyDown);
+    document.addEventListener("mousedown", handleDocumentMouseDown);
+    return () => {
+      document.removeEventListener("keydown", handleDocumentKeyDown);
+      document.removeEventListener("mousedown", handleDocumentMouseDown);
+    };
+  }, [menuOpen]);
+
   function startSave(value: string): void {
     const epoch = epochRef.current;
     const savePageId = pageIdRef.current;
@@ -272,7 +342,7 @@ export function PagePage() {
     setSaveStatus((current) => (current === "saved" ? "idle" : current));
   }
 
-  function handleKeyDown(event: KeyboardEvent<HTMLInputElement>): void {
+  function handleKeyDown(event: ReactKeyboardEvent<HTMLInputElement>): void {
     if (event.nativeEvent.isComposing) return;
     if (event.key === "Enter") {
       event.preventDefault();
@@ -287,6 +357,132 @@ export function PagePage() {
       queuedSaveRef.current = false;
       setSaveStatus((current) => (current === "saved" ? "idle" : current));
     }
+  }
+
+  function adoptMetadata(updated: PageSummary, targetPageId: string): void {
+    if (pageRef.current !== null && pageRef.current.id === targetPageId) {
+      pageRef.current = {
+        ...pageRef.current,
+        icon: updated.icon,
+        cover: updated.cover,
+        properties: updated.properties,
+      };
+    }
+    setLoadState((current): LoadState => {
+      if (current.status !== "ready" || current.pageId !== targetPageId) return current;
+      return {
+        status: "ready",
+        pageId: targetPageId,
+        page: {
+          ...current.page,
+          icon: updated.icon,
+          cover: updated.cover,
+          properties: updated.properties,
+        },
+      };
+    });
+  }
+
+  async function runMetadataOperation(
+    work: (controller: AbortController, targetPageId: string) => Promise<PageSummary>,
+    fallbackMessage: string,
+    coverUpload = false,
+  ): Promise<PageSummary | null> {
+    if (metaControllerRef.current !== null) return null;
+    const targetPageId = pageIdRef.current;
+    const epoch = epochRef.current;
+    const controller = new AbortController();
+    metaControllerRef.current = controller;
+    setOptionsPending(true);
+    if (coverUpload) setCoverUploading(true);
+    setOptionsError(null);
+    try {
+      const updated = await work(controller, targetPageId);
+      if (controller.signal.aborted || epochRef.current !== epoch) return null;
+      adoptMetadata(updated, targetPageId);
+      return updated;
+    } catch (caught: unknown) {
+      if (controller.signal.aborted || epochRef.current !== epoch) return null;
+      setOptionsError(metadataErrorMessage(caught, fallbackMessage));
+      return null;
+    } finally {
+      if (metaControllerRef.current === controller) {
+        metaControllerRef.current = null;
+        if (epochRef.current === epoch) {
+          setOptionsPending(false);
+          if (coverUpload) setCoverUploading(false);
+        }
+      }
+    }
+  }
+
+  async function applyOptions(patch: PageOptionsPatch): Promise<void> {
+    const currentPage = pageRef.current;
+    if (currentPage === null || currentPage.id !== pageIdRef.current) return;
+    const merged = mergePageOptions(currentPage.properties, patch);
+    await runMetadataOperation(
+      (controller, target) => updatePage(target, { properties: merged }, controller.signal),
+      METADATA_FALLBACK_MESSAGE,
+    );
+  }
+
+  async function handleSetIcon(): Promise<void> {
+    const emoji = pageIconEmoji({ type: "emoji", emoji: iconDraft });
+    if (emoji === null) {
+      setOptionsError(ICON_INVALID_MESSAGE);
+      return;
+    }
+    const updated = await runMetadataOperation(
+      (controller, target) =>
+        updatePage(target, { icon: { type: "emoji", emoji } }, controller.signal),
+      METADATA_FALLBACK_MESSAGE,
+    );
+    if (updated !== null) {
+      setIconDraft(pageIconEmoji(updated.icon) ?? "");
+    }
+  }
+
+  async function handleRemoveIcon(): Promise<void> {
+    const updated = await runMetadataOperation(
+      (controller, target) => updatePage(target, { icon: null }, controller.signal),
+      METADATA_FALLBACK_MESSAGE,
+    );
+    if (updated !== null) {
+      setIconDraft("");
+    }
+  }
+
+  function handleCoverFile(input: HTMLInputElement): void {
+    const file = input.files?.[0] ?? null;
+    input.value = "";
+    if (file === null) return;
+    if (!file.type.startsWith("image/")) {
+      setOptionsError(COVER_TYPE_MESSAGE);
+      return;
+    }
+    void uploadCover(file);
+  }
+
+  async function uploadCover(file: File): Promise<void> {
+    await runMetadataOperation(
+      async (controller, target) => {
+        const uploaded = await uploadFileForPage(file, target, controller.signal);
+        return await updatePage(
+          target,
+          { cover: { type: "file", fileId: uploaded.id, url: fileUrl(uploaded.id) } },
+          controller.signal,
+        );
+      },
+      COVER_FALLBACK_MESSAGE,
+      true,
+    );
+  }
+
+  async function handleRemoveCover(): Promise<void> {
+    await runMetadataOperation(
+      (controller, target) => updatePage(target, { cover: null }, controller.signal),
+      METADATA_FALLBACK_MESSAGE,
+    );
   }
 
   async function handleRestore(): Promise<void> {
@@ -418,11 +614,28 @@ export function PagePage() {
   }
 
   const { page } = state;
-  const icon = typeof page.icon === "string" && page.icon.trim().length > 0 ? page.icon : null;
+  const icon = pageIconEmoji(page.icon);
+  const cover = pageCoverUrl(page.cover);
+  const options = readPageOptions(page.properties);
   const isTrashed = page.inTrash;
+  const pageClasses = [styles.page];
+  const contentClasses = [styles.content];
+  if (options.fullWidth) {
+    pageClasses.push(styles.fullWidth);
+    contentClasses.push(styles.fullWidth);
+  }
+  if (options.smallText) {
+    pageClasses.push(styles.smallText);
+    contentClasses.push(styles.smallText);
+  }
+  let fontClass = styles.fontDefault;
+  if (options.font === "serif") fontClass = styles.fontSerif;
+  if (options.font === "mono") fontClass = styles.fontMono;
+  pageClasses.push(fontClass);
+  contentClasses.push(fontClass);
 
   return (
-    <article className={styles.page}>
+    <article className={pageClasses.join(" ")}>
       {isTrashed && (
         <section className={styles.trashBanner} aria-label="Trash">
           <p className={styles.trashMessage}>This page is in Trash</p>
@@ -483,6 +696,7 @@ export function PagePage() {
           )}
         </section>
       )}
+      {cover !== null && <img className={styles.cover} src={cover} alt="Page cover" />}
       <div className={styles.header}>
         {workspaceName !== null && <p className={styles.meta}>{workspaceName}</p>}
         <div className={styles.titleRow}>
@@ -504,7 +718,140 @@ export function PagePage() {
             onBlur={() => requestSave()}
             onKeyDown={handleKeyDown}
           />
+          <button
+            ref={optionsButtonRef}
+            type="button"
+            className={styles.optionsButton}
+            aria-expanded={menuOpen}
+            aria-haspopup="dialog"
+            onClick={() => {
+              if (menuOpen) {
+                setMenuOpen(false);
+                return;
+              }
+              setIconDraft(icon ?? "");
+              setOptionsError(null);
+              setMenuOpen(true);
+            }}
+          >
+            Page options
+          </button>
         </div>
+        {menuOpen && (
+          <div
+            ref={optionsPanelRef}
+            className={styles.optionsPanel}
+            role="dialog"
+            aria-label="Page options"
+          >
+            <div className={styles.optionSection}>
+              <label className={styles.optionLabel} htmlFor="page-options-emoji">
+                Emoji
+              </label>
+              <div className={styles.optionRow}>
+                <input
+                  id="page-options-emoji"
+                  type="text"
+                  className={styles.optionInput}
+                  maxLength={32}
+                  value={iconDraft}
+                  disabled={optionsPending}
+                  onChange={(event) => setIconDraft(event.currentTarget.value)}
+                />
+                <button
+                  type="button"
+                  className={styles.optionButton}
+                  disabled={optionsPending}
+                  onClick={() => {
+                    void handleSetIcon();
+                  }}
+                >
+                  Set icon
+                </button>
+                <button
+                  type="button"
+                  className={styles.optionButton}
+                  disabled={optionsPending}
+                  onClick={() => {
+                    void handleRemoveIcon();
+                  }}
+                >
+                  Remove icon
+                </button>
+              </div>
+            </div>
+            <div className={styles.optionSection}>
+              <label className={styles.optionLabel} htmlFor="page-options-cover">
+                Upload cover
+              </label>
+              <div className={styles.optionRow}>
+                <input
+                  id="page-options-cover"
+                  type="file"
+                  accept="image/*"
+                  className={styles.optionFile}
+                  disabled={optionsPending}
+                  onChange={(event) => handleCoverFile(event.currentTarget)}
+                />
+                <button
+                  type="button"
+                  className={styles.optionButton}
+                  disabled={optionsPending}
+                  onClick={() => {
+                    void handleRemoveCover();
+                  }}
+                >
+                  Remove cover
+                </button>
+              </div>
+            </div>
+            <div className={styles.optionSection}>
+              <label className={styles.optionCheck}>
+                <input
+                  type="checkbox"
+                  checked={options.fullWidth}
+                  disabled={optionsPending}
+                  onChange={(event) => {
+                    void applyOptions({ fullWidth: event.currentTarget.checked });
+                  }}
+                />
+                <span>Full width</span>
+              </label>
+              <label className={styles.optionCheck}>
+                <input
+                  type="checkbox"
+                  checked={options.smallText}
+                  disabled={optionsPending}
+                  onChange={(event) => {
+                    void applyOptions({ smallText: event.currentTarget.checked });
+                  }}
+                />
+                <span>Small text</span>
+              </label>
+              <div className={styles.optionRow}>
+                <label className={styles.optionLabel} htmlFor="page-options-font">
+                  Font
+                </label>
+                <select
+                  id="page-options-font"
+                  className={styles.optionSelect}
+                  value={options.font}
+                  disabled={optionsPending}
+                  onChange={(event) => {
+                    const font = parsePageFont(event.currentTarget.value);
+                    if (font !== null) {
+                      void applyOptions({ font });
+                    }
+                  }}
+                >
+                  <option value="default">Default</option>
+                  <option value="serif">Serif</option>
+                  <option value="mono">Mono</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        )}
         <div className={styles.meta}>
           {saveStatus === "saving" && (
             <span className={styles.status} role="status">
@@ -516,9 +863,19 @@ export function PagePage() {
               Saved
             </span>
           )}
+          {coverUploading && (
+            <span className={styles.status} role="status">
+              Uploading cover…
+            </span>
+          )}
           {saveError !== null && (
             <span className={styles.alert} role="alert">
               {saveError}
+            </span>
+          )}
+          {optionsError !== null && (
+            <span className={styles.alert} role="alert">
+              {optionsError}
             </span>
           )}
         </div>
@@ -529,7 +886,7 @@ export function PagePage() {
         <section
           aria-label="Page content"
           data-testid="page-editor-slot"
-          className={styles.content}
+          className={contentClasses.join(" ")}
         >
           <ProductionEditor pageId={pageId} user={editorUser} />
         </section>

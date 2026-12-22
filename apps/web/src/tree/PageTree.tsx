@@ -6,6 +6,7 @@ import { type DragEvent as ReactDragEvent, type ReactElement, useRef, useState }
 import { NavLink, useNavigate } from "react-router";
 import { type CreatePageInput, type PageTreeNode, pageTitleText } from "../api/pages.js";
 import { ChevronRightIcon, DragHandleIcon, PlusIcon } from "../icons.js";
+import { pageIconEmoji } from "../pages/pageOptions.js";
 import styles from "./PageTree.module.css";
 import {
   computeDropMode,
@@ -228,7 +229,7 @@ export function PageTreeSection({ enabled }: { readonly enabled: boolean }) {
     const collapsed = collapsedIds.has(node.id);
     const dropMode = dropHint !== null && dropHint.targetId === node.id ? dropHint.mode : undefined;
     const isDragging = draggedId === node.id;
-    const icon = typeof node.icon === "string" && node.icon.trim().length > 0 ? node.icon : null;
+    const icon = pageIconEmoji(node.icon);
 
     const rowClasses = [styles.row];
     if (isDragging) rowClasses.push(styles.dragging);

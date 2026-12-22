@@ -681,7 +681,12 @@ describe("sidebar page tree UI", () => {
 
   it("renders nested links, Untitled fallback, icons and active route styling", async () => {
     const pages = [
-      node({ id: "r1", position: "a0", title: rich("Root One"), icon: "📄" }),
+      node({
+        id: "r1",
+        position: "a0",
+        title: rich("Root One"),
+        icon: { type: "emoji", emoji: "📄" },
+      }),
       node({
         id: "r2",
         position: "a1",
@@ -710,8 +715,25 @@ describe("sidebar page tree UI", () => {
     expect(rootOne.getAttribute("aria-current")).toBeNull();
     const icon = screen.getByText("📄");
     expect(icon.getAttribute("aria-hidden")).toBe("true");
+    expect(rootOne.contains(icon)).toBe(false);
     expect(screen.queryByText("[object Object]")).toBeNull();
     expect(screen.queryByText("bad")).toBeNull();
+  });
+
+  it("ignores legacy string icons while keeping accessible link names", async () => {
+    const pages = [
+      node({
+        id: "r1",
+        position: "a0",
+        title: rich("Root One"),
+        icon: "📄" as unknown as PageTreeNode["icon"],
+      }),
+    ];
+    stubAppFetch({ overrides: { "GET /api/pages/tree": () => stubJsonResponse({ pages }) } });
+    renderApp(["/"]);
+    const link = await screen.findByRole("link", { name: "Root One" });
+    expect(link.getAttribute("href")).toBe("/p/r1");
+    expect(screen.queryByText("📄")).toBeNull();
   });
 
   it("expands and collapses nodes with children and leaves leaves without a toggle", async () => {

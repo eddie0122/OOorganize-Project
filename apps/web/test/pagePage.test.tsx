@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { Link, MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App.js";
+import type { FileSummary } from "../src/api/files.js";
 import type { PageSummary } from "../src/api/pages.js";
 import { AuthProvider } from "../src/auth/AuthProvider.js";
 import { PagePage } from "../src/pages/PagePage.js";
@@ -83,6 +84,37 @@ function pageResponse(overrides: Partial<PageSummary> = {}): Response {
   return stubJsonResponse({ page: makePageSummary({ id: "abc-123", ...overrides }) });
 }
 
+const TEST_ISO = "2026-12-23T00:00:00.000Z";
+
+function fileSummary(overrides: Partial<FileSummary> = {}): FileSummary {
+  return {
+    id: "file-1",
+    workspaceId: "workspace-test",
+    pageId: "abc-123",
+    name: "cover.png",
+    mimeType: "image/png",
+    sizeBytes: 9,
+    checksum: "a".repeat(64),
+    createdBy: "user-owner",
+    createdAt: TEST_ISO,
+    updatedAt: TEST_ISO,
+    ...overrides,
+  };
+}
+
+function fileResponse(overrides: Partial<FileSummary> = {}): Response {
+  return stubJsonResponse({ file: fileSummary(overrides) }, 201);
+}
+
+function selectFile(input: HTMLElement, files: File[]): void {
+  Object.defineProperty(input, "files", { value: files, configurable: true });
+  fireEvent.change(input);
+}
+
+function patchBodies(stub: StubAppFetch, pageId = "abc-123"): unknown[] {
+  return patchCalls(stub, pageId).map((call) => call.body);
+}
+
 function renderPage(initialPath = "/p/abc-123") {
   return render(
     <MemoryRouter initialEntries={[initialPath]}>
@@ -141,7 +173,11 @@ describe("page shell loading and ready views", () => {
     await act(async () => {
       pending.resolve(
         stubJsonResponse({
-          page: makePageSummary({ id: "abc-123", title: richParts("Hel", "lo"), icon: "📄" }),
+          page: makePageSummary({
+            id: "abc-123",
+            title: richParts("Hel", "lo"),
+            icon: { type: "emoji", emoji: "📄" },
+          }),
         }),
       );
     });
@@ -607,7 +643,7 @@ describe("page shell document title and icon metadata", () => {
     }
   });
 
-  it("ignores non-string icon values", async () => {
+  it("ignores malformed and legacy icon values", async () => {
     stubAppFetch({
       overrides: {
         "GET /api/pages/abc-123": () =>
@@ -634,12 +670,29 @@ describe("page shell document title and icon metadata", () => {
           }),
       },
     });
-    renderPage();
+    const second = renderPage();
     const secondInput = (await screen.findByRole("textbox", {
       name: "Page title",
     })) as HTMLInputElement;
     expect(secondInput.value).toBe("Array icon");
     expect(screen.queryByText(/\[object/)).toBeNull();
+    second.unmount();
+
+    stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () =>
+          pageResponse({
+            title: rich("Legacy icon"),
+            icon: "📄" as unknown as PageSummary["icon"],
+          }),
+      },
+    });
+    renderPage();
+    const thirdInput = (await screen.findByRole("textbox", {
+      name: "Page title",
+    })) as HTMLInputElement;
+    expect(thirdInput.value).toBe("Legacy icon");
+    expect(screen.queryByText("📄")).toBeNull();
   });
 });
 
@@ -757,6 +810,546 @@ describe("page shell load failures and races", () => {
       expect(captured?.aborted).toBe(false);
       view.unmount();
       expect(captured?.aborted).toBe(true);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+describe("page options menu", () => {
+  it("opens and closes the accessible options dialog via button, Escape and outside click", async () => {
+    stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () => pageResponse({ icon: { type: "emoji", emoji: "📄" } }),
+      },
+    });
+    renderPage();
+    const toggle = await screen.findByRole("button", { name: "Page options" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(screen.queryByRole("dialog", { name: "Page options" })).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const dialog = screen.getByRole("dialog", { name: "Page options" });
+    expect(dialog).toBeDefined();
+    const emojiInput = screen.getByLabelText("Emoji") as HTMLInputElement;
+    expect(emojiInput.value).toBe("📄");
+    expect(emojiInput.maxLength).toBe(32);
+    expect(screen.getByLabelText("Upload cover").getAttribute("accept")).toBe("image/*");
+    expect(screen.getByRole("checkbox", { name: "Full width" })).toBeDefined();
+    expect(screen.getByRole("checkbox", { name: "Small text" })).toBeDefined();
+    const font = screen.getByRole("combobox", { name: "Font" }) as HTMLSelectElement;
+    expect(font.value).toBe("default");
+
+    fireEvent.mouseDown(dialog);
+    expect(screen.getByRole("dialog", { name: "Page options" })).toBeDefined();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("dialog", { name: "Page options" })).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(screen.getByRole("dialog", { name: "Page options" })).toBeDefined();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("dialog", { name: "Page options" })).toBeNull();
+
+    fireEvent.click(toggle);
+    fireEvent.mouseDown(toggle);
+    expect(screen.getByRole("dialog", { name: "Page options" })).toBeDefined();
+    fireEvent.click(toggle);
+    expect(screen.queryByRole("dialog", { name: "Page options" })).toBeNull();
+  });
+
+  it("sets and removes canonical icons with exact PATCH bodies", async () => {
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () => pageResponse({ icon: { type: "emoji", emoji: "📄" } }),
+        "PATCH /api/pages/abc-123": (call) => {
+          const body = call.body as { icon?: PageSummary["icon"] } | null;
+          return pageResponse({ icon: body?.icon ?? null });
+        },
+      },
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    const input = screen.getByLabelText("Emoji") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "  🚀  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Set icon" }));
+    await waitFor(() =>
+      expect(patchBodies(stub)).toEqual([{ icon: { type: "emoji", emoji: "🚀" } }]),
+    );
+    await waitFor(() => expect(input.value).toBe("🚀"));
+    expect(screen.getByText("🚀")).toBeDefined();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove icon" }));
+    await waitFor(() => expect(patchBodies(stub)).toHaveLength(2));
+    expect(patchBodies(stub)[1]).toEqual({ icon: null });
+    await waitFor(() => expect(screen.queryByText("🚀")).toBeNull());
+    expect(input.value).toBe("");
+  });
+
+  it("rejects empty and oversized emoji input without a request", async () => {
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () => pageResponse({}),
+      },
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    const input = screen.getByLabelText("Emoji") as HTMLInputElement;
+    fireEvent.click(screen.getByRole("button", { name: "Set icon" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("Enter a valid emoji of 1 to 32 characters.");
+    expect(patchCalls(stub)).toHaveLength(0);
+
+    fireEvent.change(input, { target: { value: "a".repeat(33) } });
+    fireEvent.click(screen.getByRole("button", { name: "Set icon" }));
+    await waitFor(() => expect(patchCalls(stub)).toHaveLength(0));
+    expect(screen.getByRole("alert").textContent).toBe(
+      "Enter a valid emoji of 1 to 32 characters.",
+    );
+  });
+
+  it("uploads an image cover through the file client and PATCHes the canonical cover", async () => {
+    const upload = deferred<Response>();
+    const patch = deferred<Response>();
+    const file = new File(["png-bytes"], "cover.png", { type: "image/png" });
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () => pageResponse({ cover: null }),
+        "POST /api/files": () => upload.promise,
+        "PATCH /api/pages/abc-123": () => patch.promise,
+      },
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    const fileInput = screen.getByLabelText("Upload cover") as HTMLInputElement;
+    selectFile(fileInput, [file]);
+    expect(fileInput.value).toBe("");
+    expect(await screen.findByText("Uploading cover…")).toBeDefined();
+    await waitFor(() =>
+      expect(stub.calls.some((call) => call.method === "POST" && call.path === "/api/files")).toBe(
+        true,
+      ),
+    );
+    const uploadCall = stub.calls.find(
+      (call) => call.method === "POST" && call.path === "/api/files",
+    );
+    expect(uploadCall?.search).toBe("?name=cover.png&pageId=abc-123");
+    expect(uploadCall?.body).toBe(file);
+    expect(uploadCall?.credentials).toBe("same-origin");
+    expect(uploadCall?.headers["content-type"]).toBe("image/png");
+
+    for (const control of [
+      screen.getByLabelText("Emoji"),
+      screen.getByRole("button", { name: "Set icon" }),
+      screen.getByRole("button", { name: "Remove icon" }),
+      fileInput,
+      screen.getByRole("button", { name: "Remove cover" }),
+      screen.getByRole("checkbox", { name: "Full width" }),
+      screen.getByRole("checkbox", { name: "Small text" }),
+      screen.getByRole("combobox", { name: "Font" }),
+    ]) {
+      expect((control as HTMLInputElement).disabled).toBe(true);
+    }
+    expect(screen.getByRole("button", { name: "Page options" }).hasAttribute("disabled")).toBe(
+      false,
+    );
+
+    await act(async () => {
+      upload.resolve(fileResponse());
+    });
+    await waitFor(() => expect(patchCalls(stub)).toHaveLength(1));
+    expect(patchCalls(stub)[0]?.body).toEqual({
+      cover: { type: "file", fileId: "file-1", url: "/api/files/file-1" },
+    });
+    expect(screen.getByText("Uploading cover…")).toBeDefined();
+
+    await act(async () => {
+      patch.resolve(
+        pageResponse({ cover: { type: "file", fileId: "file-1", url: "/api/files/file-1" } }),
+      );
+    });
+    const image = await screen.findByRole("img", { name: "Page cover" });
+    expect(image.getAttribute("src")).toBe("/api/files/file-1");
+    await waitFor(() => expect(screen.queryByText("Uploading cover…")).toBeNull());
+    expect((screen.getByLabelText("Emoji") as HTMLInputElement).disabled).toBe(false);
+  });
+
+  it("rejects non-image cover files without upload or PATCH", async () => {
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () => pageResponse({}),
+      },
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    const fileInput = screen.getByLabelText("Upload cover") as HTMLInputElement;
+    selectFile(fileInput, [new File(["text"], "notes.txt", { type: "text/plain" })]);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("Choose an image file for the cover.");
+    expect(fileInput.value).toBe("");
+    expect(stub.calls.some((call) => call.path === "/api/files")).toBe(false);
+    expect(patchCalls(stub)).toHaveLength(0);
+
+    selectFile(fileInput, [new File(["x"], "unknown", { type: "" })]);
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toBe("Choose an image file for the cover."),
+    );
+    expect(stub.calls.some((call) => call.path === "/api/files")).toBe(false);
+    expect(patchCalls(stub)).toHaveLength(0);
+  });
+
+  it("keeps the previous cover and shows safe alerts on upload and PATCH failures", async () => {
+    const previousCover = { type: "file", fileId: "old", url: "/api/files/old" };
+    let mode: "upload" | "patch" = "upload";
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () => pageResponse({ cover: previousCover }),
+        "POST /api/files": () => {
+          if (mode === "upload") throw new TypeError("raw upload secret");
+          return fileResponse({ id: "file-2" });
+        },
+        "PATCH /api/pages/abc-123": () =>
+          standardError(403, "restricted_resource", "You do not have permission."),
+      },
+    });
+    renderPage();
+    const initialImage = await screen.findByRole("img", { name: "Page cover" });
+    expect(initialImage.getAttribute("src")).toBe("/api/files/old");
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    const fileInput = screen.getByLabelText("Upload cover") as HTMLInputElement;
+
+    selectFile(fileInput, [new File(["x"], "cover.png", { type: "image/png" })]);
+    const uploadAlert = await screen.findByRole("alert");
+    expect(uploadAlert.textContent).toContain("Could not reach the server.");
+    expect(uploadAlert.textContent).not.toContain("raw upload secret");
+    expect(screen.getByRole("img", { name: "Page cover" }).getAttribute("src")).toBe(
+      "/api/files/old",
+    );
+    await waitFor(() => expect(fileInput.disabled).toBe(false));
+
+    mode = "patch";
+    selectFile(fileInput, [new File(["x"], "cover.png", { type: "image/png" })]);
+    await waitFor(() => expect(patchCalls(stub)).toHaveLength(1));
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toBe("You do not have permission."),
+    );
+    expect(screen.getByRole("img", { name: "Page cover" }).getAttribute("src")).toBe(
+      "/api/files/old",
+    );
+  });
+
+  it("removes the cover with { cover: null }", async () => {
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () =>
+          pageResponse({ cover: { type: "file", fileId: "old", url: "/api/files/old" } }),
+        "PATCH /api/pages/abc-123": (call) => {
+          const body = call.body as { cover?: PageSummary["cover"] } | null;
+          return pageResponse({ cover: body?.cover ?? null });
+        },
+      },
+    });
+    renderPage();
+    await screen.findByRole("img", { name: "Page cover" });
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove cover" }));
+    await waitFor(() => expect(patchBodies(stub)).toEqual([{ cover: null }]));
+    await waitFor(() => expect(screen.queryByRole("img", { name: "Page cover" })).toBeNull());
+  });
+
+  it("sends merged properties for full width, small text and font changes and applies classes", async () => {
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () =>
+          pageResponse({
+            properties: { custom: "keep", nested: { n: 1 }, fullWidth: true, font: "serif" },
+          }),
+        "PATCH /api/pages/abc-123": (call) => {
+          const body = call.body as { properties?: Record<string, unknown> } | null;
+          return pageResponse({ properties: body?.properties ?? {} });
+        },
+      },
+    });
+    const view = renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    const article = view.container.querySelector("article");
+    const content = screen.getByTestId("page-editor-slot");
+    expect(article?.className).toMatch(/fullWidth/);
+    expect(article?.className).toMatch(/fontSerif/);
+    expect(content.className).toMatch(/fullWidth/);
+    expect(content.className).toMatch(/fontSerif/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    const fullWidth = screen.getByRole("checkbox", { name: "Full width" }) as HTMLInputElement;
+    expect(fullWidth.checked).toBe(true);
+    const smallText = screen.getByRole("checkbox", { name: "Small text" }) as HTMLInputElement;
+    fireEvent.click(smallText);
+    await waitFor(() =>
+      expect(patchBodies(stub)).toEqual([
+        {
+          properties: {
+            custom: "keep",
+            nested: { n: 1 },
+            fullWidth: true,
+            smallText: true,
+            font: "serif",
+          },
+        },
+      ]),
+    );
+    await waitFor(() => expect(smallText.checked).toBe(true));
+    expect(article?.className).toMatch(/smallText/);
+    expect(content.className).toMatch(/smallText/);
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Font" }), {
+      target: { value: "mono" },
+    });
+    await waitFor(() => expect(patchBodies(stub)).toHaveLength(2));
+    expect(patchBodies(stub)[1]).toEqual({
+      properties: {
+        custom: "keep",
+        nested: { n: 1 },
+        fullWidth: true,
+        smallText: true,
+        font: "mono",
+      },
+    });
+    await waitFor(() => expect(content.className).toMatch(/fontMono/));
+
+    fireEvent.click(fullWidth);
+    await waitFor(() => expect(patchBodies(stub)).toHaveLength(3));
+    expect(patchBodies(stub)[2]).toEqual({
+      properties: {
+        custom: "keep",
+        nested: { n: 1 },
+        fullWidth: false,
+        smallText: true,
+        font: "mono",
+      },
+    });
+    await waitFor(() => expect(fullWidth.checked).toBe(false));
+    expect(article?.className).not.toMatch(/fullWidth/);
+  });
+
+  it("renders safe defaults for invalid stored options", async () => {
+    stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () =>
+          pageResponse({ properties: { fullWidth: "yes", smallText: 1, font: "comic" } }),
+      },
+    });
+    const view = renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    const article = view.container.querySelector("article");
+    const content = screen.getByTestId("page-editor-slot");
+    expect(article?.className).toMatch(/fontDefault/);
+    expect(article?.className).not.toMatch(/fullWidth/);
+    expect(article?.className).not.toMatch(/smallText/);
+    expect(content.className).toMatch(/fontDefault/);
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    expect((screen.getByRole("checkbox", { name: "Full width" }) as HTMLInputElement).checked).toBe(
+      false,
+    );
+    expect((screen.getByRole("checkbox", { name: "Small text" }) as HTMLInputElement).checked).toBe(
+      false,
+    );
+    expect((screen.getByRole("combobox", { name: "Font" }) as HTMLSelectElement).value).toBe(
+      "default",
+    );
+  });
+
+  it("shows a safe alert and keeps prior UI state when an options PATCH fails", async () => {
+    stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () => pageResponse({ properties: {} }),
+        "PATCH /api/pages/abc-123": () =>
+          standardError(403, "restricted_resource", "You do not have permission."),
+      },
+    });
+    const view = renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    const fullWidth = screen.getByRole("checkbox", { name: "Full width" }) as HTMLInputElement;
+    fireEvent.click(fullWidth);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("You do not have permission.");
+    expect(fullWidth.checked).toBe(false);
+    expect(view.container.querySelector("article")?.className).not.toMatch(/fullWidth/);
+    expect(fullWidth.disabled).toBe(false);
+    expect((screen.getByRole("combobox", { name: "Font" }) as HTMLSelectElement).disabled).toBe(
+      false,
+    );
+  });
+
+  it("maps options PATCH network failures to a safe alert without raw details", async () => {
+    stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () => pageResponse({ properties: {} }),
+        "PATCH /api/pages/abc-123": () => {
+          throw new TypeError("raw options secret");
+        },
+      },
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Small text" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Could not reach the server.");
+    expect(alert.textContent).not.toContain("raw options secret");
+  });
+
+  it("disables metadata controls while an options PATCH is pending and applies the response", async () => {
+    const pending = deferred<Response>();
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () => pageResponse({ properties: {} }),
+        "PATCH /api/pages/abc-123": () => pending.promise,
+      },
+    });
+    const view = renderPage();
+    await screen.findByRole("textbox", { name: "Page title" });
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    const fullWidth = screen.getByRole("checkbox", { name: "Full width" }) as HTMLInputElement;
+    fireEvent.click(fullWidth);
+    await waitFor(() => expect(patchCalls(stub)).toHaveLength(1));
+    expect(patchCalls(stub)[0]?.body).toEqual({
+      properties: { fullWidth: true, smallText: false, font: "default" },
+    });
+    for (const control of [
+      screen.getByLabelText("Emoji"),
+      screen.getByRole("button", { name: "Set icon" }),
+      screen.getByRole("button", { name: "Remove icon" }),
+      screen.getByLabelText("Upload cover"),
+      screen.getByRole("button", { name: "Remove cover" }),
+      fullWidth,
+      screen.getByRole("checkbox", { name: "Small text" }),
+      screen.getByRole("combobox", { name: "Font" }),
+    ]) {
+      expect((control as HTMLInputElement).disabled).toBe(true);
+    }
+    expect(screen.getByRole("button", { name: "Page options" }).hasAttribute("disabled")).toBe(
+      false,
+    );
+
+    await act(async () => {
+      pending.resolve(
+        pageResponse({ properties: { fullWidth: true, smallText: false, font: "default" } }),
+      );
+    });
+    await waitFor(() => expect(fullWidth.checked).toBe(true));
+    await waitFor(() => expect(fullWidth.disabled).toBe(false));
+    await waitFor(() =>
+      expect(view.container.querySelector("article")?.className).toMatch(/fullWidth/),
+    );
+    expect(screen.getByTestId("page-editor-slot").className).toMatch(/fullWidth/);
+  });
+
+  it("keeps title saves limited to the title field after options changes", async () => {
+    let storedProperties: Record<string, unknown> = {};
+    const stub = stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () =>
+          pageResponse({ title: rich("Hello"), properties: storedProperties }),
+        "PATCH /api/pages/abc-123": (call) => {
+          const body = call.body as {
+            title?: string;
+            properties?: Record<string, unknown>;
+          } | null;
+          if (body?.properties !== undefined) {
+            storedProperties = body.properties;
+            return pageResponse({ title: rich("Hello"), properties: storedProperties });
+          }
+          const title = body?.title ?? "";
+          return pageResponse({ title: rich(title), properties: storedProperties });
+        },
+      },
+    });
+    renderPage();
+    const input = (await screen.findByRole("textbox", { name: "Page title" })) as HTMLInputElement;
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Small text" }));
+    await waitFor(() => expect(patchBodies(stub)).toHaveLength(1));
+    fireEvent.change(input, { target: { value: "Changed" } });
+    fireEvent.blur(input);
+    await waitFor(() => expect(patchBodies(stub)).toHaveLength(2));
+    expect(patchBodies(stub)[1]).toEqual({ title: "Changed" });
+    expect(storedProperties).toEqual({ fullWidth: false, smallText: true, font: "default" });
+  });
+
+  it("aborts an in-flight metadata PATCH on page change and ignores the late result", async () => {
+    const pendingPatch = deferred<Response>();
+    let patchSignal: AbortSignal | null | undefined;
+    stubAppFetch({
+      overrides: {
+        "GET /api/pages/a": () => pageResponse({ id: "a", title: rich("Page A") }),
+        "GET /api/pages/b": () => pageResponse({ id: "b", title: rich("Page B") }),
+        "PATCH /api/pages/a": (call) => {
+          patchSignal = call.signal;
+          return pendingPatch.promise;
+        },
+      },
+    });
+    renderPageSwitcher("/p/a");
+    await screen.findByRole("textbox", { name: "Page title" });
+    fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+    fireEvent.change(screen.getByLabelText("Emoji"), { target: { value: "🚀" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set icon" }));
+    await waitFor(() => expect(patchSignal).toBeDefined());
+    expect(patchSignal?.aborted).toBe(false);
+
+    fireEvent.click(screen.getByRole("link", { name: "Go to B" }));
+    const nextInput = (await screen.findByRole("textbox", {
+      name: "Page title",
+    })) as HTMLInputElement;
+    await waitFor(() => expect(nextInput.value).toBe("Page B"));
+    expect(patchSignal?.aborted).toBe(true);
+
+    await act(async () => {
+      pendingPatch.resolve(pageResponse({ id: "a", icon: { type: "emoji", emoji: "🚀" } }));
+    });
+    await waitFor(() => expect(nextInput.value).toBe("Page B"));
+    expect(screen.queryByText("🚀")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("aborts an in-flight metadata PATCH on unmount without state-update errors", async () => {
+    const pendingPatch = deferred<Response>();
+    let patchSignal: AbortSignal | null | undefined;
+    stubAppFetch({
+      overrides: {
+        "GET /api/pages/abc-123": () => pageResponse({ title: rich("Hello") }),
+        "PATCH /api/pages/abc-123": (call) => {
+          patchSignal = call.signal;
+          return pendingPatch.promise;
+        },
+      },
+    });
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const view = renderPage();
+      await screen.findByRole("textbox", { name: "Page title" });
+      fireEvent.click(screen.getByRole("button", { name: "Page options" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "Full width" }));
+      await waitFor(() => expect(patchSignal).toBeDefined());
+      expect(patchSignal?.aborted).toBe(false);
+
+      view.unmount();
+      expect(patchSignal?.aborted).toBe(true);
+      await act(async () => {
+        pendingPatch.resolve(pageResponse({ properties: { fullWidth: true } }));
+      });
       await new Promise((resolve) => {
         setTimeout(resolve, 0);
       });
