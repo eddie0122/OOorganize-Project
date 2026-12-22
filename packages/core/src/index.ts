@@ -98,3 +98,12 @@ export {
 } from "./pages.js";
 export type { Action, AuthUser, Resource, WorkspaceRole } from "./permissions.js";
 export { can, isWorkspaceRole } from "./permissions.js";
+export type { SearchMatch, SearchMatchKind, SearchOptions, SearchResult } from "./search.js";
+export {
+  DEFAULT_SEARCH_LIMIT,
+  escapeLikePattern,
+  MAX_SEARCH_LIMIT,
+  MAX_SEARCH_QUERY_LENGTH,
+  SEARCH_SNIPPET_MAX_LENGTH,
+  searchWorkspace,
+} from "./search.js";

@@ -14,6 +14,7 @@ import { errorBody, registerApiErrors, sendApiError } from "./errors.js";
 import { MetadataBroadcaster, registerEventRoutes } from "./events.js";
 import { registerFileRoutes } from "./files.js";
 import { registerPageRoutes } from "./pages.js";
+import { registerSearchRoutes } from "./search.js";
 
 /** How long `GET /api/health` waits for a database ping before answering 503. */
 const HEALTH_PING_TIMEOUT_MS = 2000;
@@ -90,6 +91,7 @@ export async function buildApp({
   registerEventRoutes(app, metadataBroadcaster);
   const fileStorage = createLocalFileStorage(join(config.dataDir, "files"));
   registerPageRoutes(app, database.db, metadataBroadcaster, fileStorage);
+  registerSearchRoutes(app, database.db);
   registerFileRoutes(app, database.db, fileStorage);
 
   const pageDocuments = new PageDocuments(database, {
