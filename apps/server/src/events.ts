@@ -3,7 +3,13 @@ import type { FastifyInstance } from "fastify";
 import { requireAuth, requireCan } from "./auth.js";
 
 /** Metadata event types broadcast for successful page writes. */
-export type PageEventType = "page.created" | "page.updated" | "page.moved";
+export type PageEventType =
+  | "page.created"
+  | "page.updated"
+  | "page.moved"
+  | "page.trashed"
+  | "page.restored"
+  | "page.deleted";
 
 /** Sanitized page metadata event delivered over the authenticated channel. */
 export interface PageEvent {

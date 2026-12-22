@@ -88,8 +88,8 @@ export async function buildApp({
   const metadataBroadcaster = new MetadataBroadcaster();
   app.decorate("metadataBroadcaster", metadataBroadcaster);
   registerEventRoutes(app, metadataBroadcaster);
-  registerPageRoutes(app, database.db, metadataBroadcaster);
   const fileStorage = createLocalFileStorage(join(config.dataDir, "files"));
+  registerPageRoutes(app, database.db, metadataBroadcaster, fileStorage);
   registerFileRoutes(app, database.db, fileStorage);
 
   const pageDocuments = new PageDocuments(database, {

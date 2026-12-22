@@ -1,7 +1,8 @@
 import type { Database } from "@ooorganize/db";
-import { blocks, documents, pages } from "@ooorganize/db/schema";
+import { blocks, documents, files, pages } from "@ooorganize/db/schema";
 import { createInitialPageContent, sanitizeText } from "@ooorganize/editor";
-import { and, asc, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import type { FileStorage } from "./files.js";
 import { fractionalIndexBetween } from "./fractionalIndex.js";
 import { newId, parseId } from "./ids.js";
 import { PageForbiddenError, PageNotFoundError, PageValidationError } from "./pageErrors.js";
@@ -45,6 +46,12 @@ export interface PageSummary {
 export interface PageTreeNode extends PageSummary {
   children: PageTreeNode[];
 }
+
+export type PermanentDeleteResult = {
+  page: PageSummary;
+  deletedPageIds: string[];
+  deletedFileIds: string[];
+};
 
 export interface CreatePageInput {
   parentType?: "workspace" | "page";
@@ -924,4 +931,330 @@ export async function movePage(
     }
     return toPageSummary(updated);
   });
+}
+
+/**
+ * Breadth-first walk returning the target page followed by every same-workspace
+ * descendant page in deterministic discovery order. Iterative and bounded by a
+ * visited set so cycles and self-references terminate.
+ */
+async function collectSubtree(
+  tx: Transaction,
+  workspaceId: string,
+  rootPage: PageRow,
+): Promise<PageRow[]> {
+  const visited = new Set<string>([rootPage.id]);
+  const result: PageRow[] = [rootPage];
+  let frontier: string[] = [rootPage.id];
+  while (frontier.length > 0) {
+    const rows = await tx
+      .select()
+      .from(pages)
+      .where(
+        and(
+          eq(pages.workspaceId, workspaceId),
+          eq(pages.parentType, "page"),
+          inArray(pages.parentId, frontier),
+        ),
+      )
+      .orderBy(POSITION_ORDER, asc(pages.id));
+    const next: string[] = [];
+    for (const row of rows) {
+      if (row.workspaceId !== workspaceId || visited.has(row.id)) {
+        continue;
+      }
+      visited.add(row.id);
+      result.push(row);
+      next.push(row.id);
+    }
+    frontier = next;
+  }
+  return result;
+}
+
+/**
+ * Walks a page's parent chain upward, returning only trashed same-workspace
+ * ancestors. Stops at the workspace root, a missing/foreign/non-Phase-1 parent,
+ * a repeated id (cycle) or an already-active ancestor.
+ */
+async function collectAncestors(
+  tx: Transaction,
+  workspaceId: string,
+  page: PageRow,
+): Promise<PageRow[]> {
+  const ancestors: PageRow[] = [];
+  const visited = new Set<string>([page.id]);
+  let cursor: PageRow = page;
+  while (cursor.parentType === "page" && cursor.parentId !== null) {
+    const parentId = cursor.parentId;
+    if (visited.has(parentId)) {
+      break;
+    }
+    visited.add(parentId);
+    const [parent] = await tx.select().from(pages).where(eq(pages.id, parentId));
+    if (
+      parent === undefined ||
+      parent.workspaceId !== workspaceId ||
+      (parent.parentType !== "workspace" && parent.parentType !== "page")
+    ) {
+      break;
+    }
+    if (!parent.inTrash) {
+      break;
+    }
+    ancestors.push(parent);
+    cursor = parent;
+  }
+  return ancestors;
+}
+
+/**
+ * Moves an active page and its active descendants to trash with one shared
+ * `trashedAt` batch timestamp. Content, documents and blocks are preserved;
+ * already-trashed descendants keep their earlier `trashedAt`.
+ */
+export async function trashPage(
+  db: Database,
+  actor: AuthUser | null,
+  pageIdInput: string,
+): Promise<PageSummary> {
+  const user = authorize(actor, "page.delete", {
+    type: "page",
+    workspaceId: actor?.workspaceId ?? "",
+    inTrash: false,
+  });
+  const pageId = typeof pageIdInput === "string" ? parseId(pageIdInput) : null;
+  if (pageId === null) {
+    throw new PageNotFoundError();
+  }
+
+  return db.transaction(async (tx) => {
+    const [row] = await tx.select().from(pages).where(eq(pages.id, pageId));
+    if (row === undefined || row.workspaceId !== user.workspaceId) {
+      throw new PageNotFoundError();
+    }
+    if (
+      !can(user, "page.delete", {
+        type: "page",
+        workspaceId: row.workspaceId,
+        inTrash: row.inTrash,
+      })
+    ) {
+      throw new PageForbiddenError();
+    }
+    if (row.inTrash !== false) {
+      throw new PageValidationError("Page is already in trash.");
+    }
+
+    const subtree = await collectSubtree(tx, user.workspaceId, row);
+    const activeIds = subtree
+      .filter((descendant) => descendant.inTrash === false)
+      .map((descendant) => descendant.id);
+    const now = new Date();
+    const updatedRows = await tx
+      .update(pages)
+      .set({
+        inTrash: true,
+        trashedAt: now,
+        lastEditedBy: user.userId,
+        lastEditedAt: now,
+      })
+      .where(and(eq(pages.workspaceId, user.workspaceId), inArray(pages.id, activeIds)))
+      .returning();
+    const updatedTarget = updatedRows.find((updated) => updated.id === row.id);
+    if (updatedTarget === undefined) {
+      throw new PageNotFoundError();
+    }
+    return toPageSummary(updatedTarget);
+  });
+}
+
+/**
+ * Restores a trashed page, its same-batch descendants (matching `trashedAt`
+ * time value) and its trashed ancestor chain. Separately trashed descendants
+ * and other children of restored ancestors stay in trash.
+ */
+export async function restorePage(
+  db: Database,
+  actor: AuthUser | null,
+  pageIdInput: string,
+): Promise<PageSummary> {
+  const user = authorize(actor, "page.restore", {
+    type: "page",
+    workspaceId: actor?.workspaceId ?? "",
+    inTrash: true,
+  });
+  const pageId = typeof pageIdInput === "string" ? parseId(pageIdInput) : null;
+  if (pageId === null) {
+    throw new PageNotFoundError();
+  }
+
+  return db.transaction(async (tx) => {
+    const [row] = await tx.select().from(pages).where(eq(pages.id, pageId));
+    if (row === undefined || row.workspaceId !== user.workspaceId) {
+      throw new PageNotFoundError();
+    }
+    if (
+      !can(user, "page.restore", {
+        type: "page",
+        workspaceId: row.workspaceId,
+        inTrash: row.inTrash,
+      })
+    ) {
+      throw new PageForbiddenError();
+    }
+    if (row.inTrash !== true) {
+      throw new PageValidationError("Page is not in trash.");
+    }
+
+    const subtree = await collectSubtree(tx, user.workspaceId, row);
+    const restoreIds = new Set<string>([row.id]);
+    const targetTrashedAt = row.trashedAt === null ? null : row.trashedAt.getTime();
+    if (targetTrashedAt !== null) {
+      for (const descendant of subtree) {
+        if (descendant.id === row.id) {
+          continue;
+        }
+        if (
+          descendant.inTrash &&
+          descendant.trashedAt !== null &&
+          descendant.trashedAt.getTime() === targetTrashedAt
+        ) {
+          restoreIds.add(descendant.id);
+        }
+      }
+    }
+    const ancestors = await collectAncestors(tx, user.workspaceId, row);
+    for (const ancestor of ancestors) {
+      if (ancestor.inTrash) {
+        restoreIds.add(ancestor.id);
+      }
+    }
+
+    const now = new Date();
+    const updatedRows = await tx
+      .update(pages)
+      .set({
+        inTrash: false,
+        trashedAt: null,
+        lastEditedBy: user.userId,
+        lastEditedAt: now,
+      })
+      .where(and(eq(pages.workspaceId, user.workspaceId), inArray(pages.id, [...restoreIds])))
+      .returning();
+    const restoredTarget = updatedRows.find((updated) => updated.id === row.id);
+    if (restoredTarget === undefined) {
+      throw new PageNotFoundError();
+    }
+    return toPageSummary(restoredTarget);
+  });
+}
+
+/**
+ * Permanently deletes a trashed page and every same-workspace descendant row,
+ * cascading documents/blocks/files and best-effort deleting stored blobs after
+ * the transaction commits. Workspace-level files (`pageId = null`) are kept.
+ */
+export async function deletePagePermanently(
+  db: Database,
+  storage: FileStorage | undefined,
+  actor: AuthUser | null,
+  pageIdInput: string,
+): Promise<PermanentDeleteResult> {
+  const user = authorize(actor, "page.delete_permanent", {
+    type: "page",
+    workspaceId: actor?.workspaceId ?? "",
+    inTrash: true,
+  });
+  const pageId = typeof pageIdInput === "string" ? parseId(pageIdInput) : null;
+  if (pageId === null) {
+    throw new PageNotFoundError();
+  }
+
+  const outcome = await db.transaction(async (tx) => {
+    const [row] = await tx.select().from(pages).where(eq(pages.id, pageId));
+    if (row === undefined || row.workspaceId !== user.workspaceId) {
+      throw new PageNotFoundError();
+    }
+    if (
+      !can(user, "page.delete_permanent", {
+        type: "page",
+        workspaceId: row.workspaceId,
+        inTrash: row.inTrash,
+      })
+    ) {
+      throw new PageForbiddenError();
+    }
+    if (row.inTrash !== true) {
+      throw new PageValidationError("Only trashed pages can be permanently deleted.");
+    }
+
+    const subtree = await collectSubtree(tx, user.workspaceId, row);
+    const pageIds = subtree.map((descendant) => descendant.id);
+    const fileRows = await tx
+      .select({ id: files.id, storageKey: files.storageKey })
+      .from(files)
+      .where(and(eq(files.workspaceId, user.workspaceId), inArray(files.pageId, pageIds)))
+      .orderBy(asc(files.id));
+    const deletedFileIds = fileRows.map((file) => file.id);
+    const storageKeys = fileRows.map((file) => file.storageKey);
+    const page = toPageSummary(row);
+
+    await tx
+      .delete(pages)
+      .where(and(eq(pages.workspaceId, user.workspaceId), inArray(pages.id, pageIds)));
+
+    return { page, deletedPageIds: pageIds, deletedFileIds, storageKeys };
+  });
+
+  if (storage !== undefined) {
+    for (const key of outcome.storageKeys) {
+      try {
+        await storage.delete(key);
+      } catch {
+        // Best-effort blob cleanup must not fail an already-committed delete.
+      }
+    }
+  }
+  return {
+    page: outcome.page,
+    deletedPageIds: outcome.deletedPageIds,
+    deletedFileIds: outcome.deletedFileIds,
+  };
+}
+
+/**
+ * Lists trashed workspace/page rows in the actor's workspace filtered through
+ * `can("page.read")`, ordered by `trashedAt DESC NULLS LAST`, then position and id.
+ */
+export async function listTrash(db: Database, actor: AuthUser | null): Promise<PageSummary[]> {
+  const user = authorize(actor, "workspace.read", {
+    type: "workspace",
+    workspaceId: actor?.workspaceId ?? "",
+  });
+
+  const rows = await db
+    .select()
+    .from(pages)
+    .where(
+      and(
+        eq(pages.workspaceId, user.workspaceId),
+        eq(pages.inTrash, true),
+        inArray(pages.parentType, ["workspace", "page"]),
+      ),
+    )
+    .orderBy(sql`${pages.trashedAt} desc nulls last`, POSITION_ORDER, asc(pages.id));
+
+  return rows
+    .filter(
+      (row) =>
+        row.workspaceId === user.workspaceId &&
+        (row.parentType === "workspace" || row.parentType === "page") &&
+        can(user, "page.read", {
+          type: "page",
+          workspaceId: row.workspaceId,
+          inTrash: row.inTrash,
+        }),
+    )
+    .map(toPageSummary);
 }

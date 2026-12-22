@@ -81,14 +81,19 @@ export type {
   PageTitleTextItem,
   PageTreeNode,
   PageUpdateInput,
+  PermanentDeleteResult,
 } from "./pages.js";
 export {
   createPage,
+  deletePagePermanently,
   getPageTree,
+  listTrash,
   movePage,
   readPage,
+  restorePage,
   titleFromPlainText,
   titlePlainText,
+  trashPage,
   updatePage,
 } from "./pages.js";
 export type { Action, AuthUser, Resource, WorkspaceRole } from "./permissions.js";
