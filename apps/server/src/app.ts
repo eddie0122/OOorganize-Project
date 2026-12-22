@@ -11,6 +11,7 @@ import { attachCollab } from "./documents/collab.js";
 import { PageDocuments } from "./documents/PageDocuments.js";
 import { registerPrototypeRoutes } from "./documents/routes.js";
 import { errorBody, registerApiErrors, sendApiError } from "./errors.js";
+import { registerPageRoutes } from "./pages.js";
 
 /** How long `GET /api/health` waits for a database ping before answering 503. */
 const HEALTH_PING_TIMEOUT_MS = 2000;
@@ -82,6 +83,7 @@ export async function buildApp({
 
   registerApiErrors(app);
   registerAuth(app, database.db);
+  registerPageRoutes(app, database.db);
 
   const pageDocuments = new PageDocuments(database, {
     warn: (obj, msg) => app.log.warn(obj, msg),

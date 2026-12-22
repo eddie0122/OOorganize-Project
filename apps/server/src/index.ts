@@ -30,3 +30,4 @@ export {
 export { registerPrototypeRoutes } from "./documents/routes.js";
 export { saveDocument, saveDocumentWithSnapshot } from "./documents/saveDocument.js";
 export { ApiError } from "./errors.js";
+export { registerPageRoutes } from "./pages.js";
